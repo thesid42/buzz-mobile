@@ -241,6 +241,10 @@ class ChannelDetailsPage extends HookConsumerWidget {
                 member.isBot == bot && isArchived(member) == archivedPart,
           ),
     ].take(_channelMemberPreviewLimit).toList();
+    final showAllMembers = memberCount > _channelMemberPreviewLimit;
+    final showMemberActions =
+        showAllMembers || previewMembers.any((member) => member.isBot);
+    final memberActionsLabel = showAllMembers ? 'See all' : 'Member actions';
     final userCache = ref.watch(userCacheProvider);
     final memberLabels = watchChannelIdentityLabels(
       ref,
@@ -596,12 +600,12 @@ class ChannelDetailsPage extends HookConsumerWidget {
               avatarUrl: userCache[member.pubkey.toLowerCase()]?.avatarUrl,
               isArchived: isArchived(member),
             ),
-          if (memberCount > _channelMemberPreviewLimit)
+          if (showMemberActions)
             AppListRowRaw(
               key: const ValueKey('channel-details-members-row'),
               leading: SizedBox.square(dimension: memberSize),
               title: Text(
-                'See all',
+                memberActionsLabel,
                 style: sheetActionTextStyle.copyWith(
                   color: context.colors.onSurface,
                 ),
