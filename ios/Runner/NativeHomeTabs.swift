@@ -17,20 +17,22 @@ private final class NativeHomeTabs: NSObject, FlutterPlatformView, UITabBarContr
   let host: HomeTabHost
   let channel: FlutterMethodChannel
   private var tabImages: [(item: UITabBarItem, outline: UIImage, filled: UIImage)] = []
-  private let names = ["home", "messages"]
+  private let names: [String]
 
   init(frame: CGRect, id: Int64, arguments: Any?, messenger: FlutterBinaryMessenger) {
+    let search = (arguments as? [String: Any])?["search"] as? Bool == true
+    names = ["activity", "messages", search ? "search" : "agents"]
     host = HomeTabHost(frame: frame)
     channel = FlutterMethodChannel(name: "buzz/home_tabs/\(id)", binaryMessenger: messenger)
     super.init()
     let controller = host.tabs
-    if #available(iOS 18.0, *) { controller.mode = .tabBar }
-    if #available(iOS 17.0, *) { controller.traitOverrides.horizontalSizeClass = .compact }
-    controller.viewControllers = zip(names, ["house", "message.circle"]).map { name, symbol in
+    controller.mode = .tabBar
+    controller.traitOverrides.horizontalSizeClass = .compact
+    controller.viewControllers = zip(names, ["tray", "message.circle", search ? "magnifyingglass" : "agent"]).map { name, symbol in
       let page = UIViewController()
       page.view.backgroundColor = .clear
       let icon = NativeTabler.image(symbol, size: 24)
-      let filled = UIImage(named: name == "home" ? "tabler-home-filled" : "tabler-message-circle-filled")
+      let filled = homeTabFilledImage(name) ?? icon
       page.tabBarItem = UITabBarItem(title: nil, image: icon, selectedImage: filled?.withRenderingMode(.alwaysTemplate))
       if let icon, let filled { tabImages.append((page.tabBarItem, icon, filled)) }
       page.tabBarItem.accessibilityLabel = name.capitalized
@@ -40,6 +42,11 @@ private final class NativeHomeTabs: NSObject, FlutterPlatformView, UITabBarContr
     update(arguments)
     channel.setMethodCallHandler { [weak self] call, result in
       guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
+      // Dart installs its geometry handler before sending the first update.
+      if let self, self.host.geometryChannel == nil {
+        self.host.geometryChannel = self.channel
+        self.host.setNeedsLayout()
+      }
       self?.update(call.arguments)
       result(nil)
     }
@@ -52,6 +59,7 @@ private final class NativeHomeTabs: NSObject, FlutterPlatformView, UITabBarContr
     if let name, let index = names.firstIndex(of: name), host.tabs.selectedIndex != index {
       host.tabs.selectedIndex = index
     }
+    applyActivityDot(values, to: host.tabs.viewControllers?.map(\.tabBarItem) ?? [])
   }
 
   func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
@@ -86,6 +94,8 @@ private func applyTabColors(
 // selection indicator. Flutter supplies the content for the selected tab.
 private final class HomeTabHost: UIView {
   let tabs = UITabBarController()
+  var geometryChannel: FlutterMethodChannel?
+  private var reportedHeader: [CGFloat]?
   override func didMoveToWindow() {
     super.didMoveToWindow()
     if window == nil {
@@ -102,31 +112,54 @@ private final class HomeTabHost: UIView {
         tabs.view.backgroundColor = .clear
         tabs.didMove(toParent: parent)
         setNeedsLayout()
+        // Reserved regions can settle after attachment.
+        DispatchQueue.main.async { [weak self] in self?.setNeedsLayout() }
         break
       }
       responder = current.next
     }
   }
 
+  override func safeAreaInsetsDidChange() {
+    super.safeAreaInsetsDidChange()
+    setNeedsLayout()
+  }
+
   override func layoutSubviews() {
     super.layoutSubviews()
     guard tabs.view.superview === self else { return }
+    // Embedded Search has no navigation bar to publish the portrait row.
+    if let geometryChannel {
+      reportPortraitHeader(to: geometryChannel, previous: &reportedHeader)
+    }
     // Give the controller room for its normal bottom layout, then align the
     // system bar with this platform view's safe-area-adjusted slot.
     let height: CGFloat = 240
-    tabs.view.frame = CGRect(x: 0, y: bounds.height - height, width: bounds.width, height: height)
+    // Match the iPad's 62 pt system capsule to the 56 pt New button.
+    // Measure before scaling so UIKit reports untransformed item geometry.
+    let sidebar = traitCollection.userInterfaceIdiom == .pad &&
+      traitCollection.horizontalSizeClass == .regular
+    let scale: CGFloat = sidebar ? 56.0 / 62.0 : 1
+    let width = sidebar ? bounds.width / scale : bounds.width
+    tabs.view.transform = .identity
+    tabs.view.frame = CGRect(x: bounds.midX - width / 2, y: bounds.height - height, width: width, height: height)
     tabs.view.layoutIfNeeded()
     let bar = tabs.tabBar.convert(tabs.tabBar.bounds, to: self)
     // The system reserves a bottom inset inside the tab bar's own bounds.
     let frame = tabs.tabBar.items?.first?.accessibilityFrame ?? .zero
     let itemCenter = frame.isEmpty ? bar.midY - 10 : convert(frame, from: nil).midY
-    tabs.view.frame.origin.y += bounds.midY - itemCenter
+    let distance = itemCenter - tabs.view.center.y
+    tabs.view.transform = CGAffineTransform(scaleX: scale, y: scale)
+    // UIKit offsets the scaled glass below its layout center on iPad.
+    let glassOffset: CGFloat = sidebar ? 4.5 : 0
+    tabs.view.center.y = bounds.midY - distance * scale - glassOffset
   }
 }
 
 // Rotate only the UIKit control. Its Flutter host and hit-test frame stay vertical.
 private final class RailTabBarHost: UIView {
   let bar = UITabBar()
+  var geometryChannel: FlutterMethodChannel?
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -134,7 +167,7 @@ private final class RailTabBarHost: UIView {
     bar.tintColor = .label
     bar.unselectedItemTintColor = .secondaryLabel
     // The open display is regular width, where items would center at a fixed width.
-    if #available(iOS 17.0, *) { bar.traitOverrides.horizontalSizeClass = .compact }
+    bar.traitOverrides.horizontalSizeClass = .compact
     addSubview(bar)
   }
 
@@ -148,6 +181,9 @@ private final class RailTabBarHost: UIView {
 
   override func layoutSubviews() {
     super.layoutSubviews()
+    // Reading reserved regions here lets UIKit invalidate the persistent
+    // rail when a fold changes without resizing the window.
+    if let geometryChannel { reportRailGeometry(to: geometryChannel) }
     // The floating tab bar includes a 20-point margin at each end.
     // UIKit also reserves a bottom inset, which rotates onto the side of the rail.
     let bottomInset: CGFloat = 22
@@ -166,17 +202,18 @@ private final class RailTabBarHost: UIView {
 private final class NativeRailTabs: NSObject, FlutterPlatformView, UITabBarDelegate {
   private let host: RailTabBarHost
   private let channel: FlutterMethodChannel
-  private let names = ["home", "messages"]
+  private let names: [String]
   private var tabImages: [(item: UITabBarItem, outline: UIImage, filled: UIImage)] = []
 
   init(frame: CGRect, id: Int64, arguments: Any?, messenger: FlutterBinaryMessenger) {
+    let search = (arguments as? [String: Any])?["search"] as? Bool == true
+    names = ["activity", "messages", search ? "search" : "agents"]
     host = RailTabBarHost(frame: frame)
     channel = FlutterMethodChannel(name: "buzz/home_tabs/\(id)", binaryMessenger: messenger)
     super.init()
     host.bar.items = names.enumerated().map { index, name in
-      let home = index == 0
-      let outline = NativeTabler.image(home ? "house" : "message.circle", size: 24)
-      let filled = UIImage(named: home ? "tabler-home-filled" : "tabler-message-circle-filled")
+      let outline = NativeTabler.image(["tray", "message.circle", search ? "magnifyingglass" : "agent"][index], size: 24)
+      let filled = homeTabFilledImage(name) ?? outline
       let item = UITabBarItem(title: nil, image: upright(outline), selectedImage: upright(filled))
       item.tag = index
       item.accessibilityLabel = name.capitalized
@@ -188,6 +225,7 @@ private final class NativeRailTabs: NSObject, FlutterPlatformView, UITabBarDeleg
       return item
     }
     host.bar.delegate = self
+    host.geometryChannel = channel
     update(arguments)
     channel.setMethodCallHandler { [weak self] call, result in
       guard call.method == "update" else { result(FlutterMethodNotImplemented); return }
@@ -209,10 +247,10 @@ private final class NativeRailTabs: NSObject, FlutterPlatformView, UITabBarDeleg
   private func update(_ arguments: Any?) {
     guard let values = arguments as? [String: Any] else { return }
     applyTabColors(values, to: host.bar, images: tabImages)
-    if let name = values["selected"] as? String, let index = names.firstIndex(of: name),
-       index != host.bar.selectedItem?.tag {
-      host.bar.selectedItem = host.bar.items?[index]
+    if let name = values["selected"] as? String, let index = names.firstIndex(of: name) {
+      if index != host.bar.selectedItem?.tag { host.bar.selectedItem = host.bar.items?[index] }
     }
+    applyActivityDot(values, to: host.bar.items ?? [], rotated: true)
   }
 
   func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
@@ -221,4 +259,45 @@ private final class NativeRailTabs: NSObject, FlutterPlatformView, UITabBarDeleg
 
   func view() -> UIView { host }
   deinit { channel.setMethodCallHandler(nil) }
+}
+
+/// Marks the Activity tab with a small dot, like the header bell had, while
+/// anything in it is unread. Runs after the tab colors reset its images.
+private func applyActivityDot(_ values: [String: Any], to items: [UITabBarItem], rotated: Bool = false) {
+  guard let item = items.first else { return }
+  let unread = values["activityUnread"] as? Bool == true
+  item.accessibilityValue = unread ? "Unread items" : nil
+  let scale = CGFloat((values["dotScale"] as? NSNumber)?.doubleValue ?? 0)
+  guard scale > 0, let bits = (values["dot"] as? NSNumber)?.uint32Value else { return }
+  let dot = UIColor(red: CGFloat((bits >> 16) & 255) / 255, green: CGFloat((bits >> 8) & 255) / 255,
+                    blue: CGFloat(bits & 255) / 255, alpha: CGFloat(bits >> 24) / 255)
+  item.image = item.image.map { dotted($0, color: dot, scale: scale, rotated: rotated) }
+  item.selectedImage = item.selectedImage.map { dotted($0, color: dot, scale: scale, rotated: rotated) }
+}
+
+/// [rotated] icons are pre-turned for the rail's rotated bar, so the corner
+/// that reads as top right on screen is the bitmap's top left.
+private func dotted(_ icon: UIImage, color: UIColor, scale: CGFloat, rotated: Bool = false) -> UIImage {
+  let radius = 4 * scale
+  let ring = 2 * scale
+  let centerX = rotated ? 4 : icon.size.width - 4
+  let rect = CGRect(x: centerX - radius, y: 4 - radius, width: 2 * radius, height: 2 * radius)
+  return UIGraphicsImageRenderer(size: icon.size).image { context in
+    icon.draw(at: .zero)
+    // Clear a ring so the dot reads apart from the inbox outline.
+    context.cgContext.setBlendMode(.clear)
+    context.cgContext.fillEllipse(in: rect.insetBy(dx: -ring, dy: -ring))
+    context.cgContext.setBlendMode(.normal)
+    color.setFill()
+    context.cgContext.fillEllipse(in: rect)
+  }.withRenderingMode(.alwaysOriginal)
+}
+
+/// Search and Agents keep their outlines when selected.
+private func homeTabFilledImage(_ name: String) -> UIImage? {
+  switch name {
+  case "activity": return UIImage(named: "tabler-inbox-filled")
+  case "messages": return UIImage(named: "tabler-message-circle-filled")
+  default: return nil
+  }
 }

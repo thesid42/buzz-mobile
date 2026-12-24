@@ -16,11 +16,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// CLOSED classification, event batching and OK all run production code.
 /// Retains replaceable heads the way the relay does: `created_at DESC, id ASC`.
 class SidebarRelay {
-  SidebarRelay() {
+  SidebarRelay({nostr.Keys? keys}) : keys = keys ?? nostr.Keys.generate() {
     session.debugAttachSocketForTest(_ScriptedSocket(_onSend));
   }
 
-  final keys = nostr.Keys.generate();
+  final nostr.Keys keys;
   final rateLimitGate = RelayRateLimitGate();
   late final session = ConnectedRelaySession(
     httpClient: MockClient(_handleHttp),
@@ -50,6 +50,9 @@ class SidebarRelay {
   final snapshotHosts = <String>[];
   final _liveSubIds = <String?, String>{};
   int historyFailures = 0;
+
+  /// The next history read for this `d` tag fails.
+  String? rejectHistoryFor;
   int writerFailures = 0;
   final writerQueries = <String>[];
   NostrEvent Function(NostrEvent)? replaceNextPublish;
@@ -57,6 +60,7 @@ class SidebarRelay {
   Completer<void>? holdWriter;
   // Pause the response after the writer has selected its head.
   Completer<void>? holdWriterResponse;
+  int rateLimitedWrites = 0;
   Completer<void>? holdOk;
   String? rejectLive;
   bool withholdEose = false;
@@ -131,6 +135,14 @@ class SidebarRelay {
       final event = NostrEvent.fromJson(message[1] as Map<String, dynamic>);
       published.add(event);
       publishedTo.add(session.relayUrl);
+      if (rateLimitedWrites > 0) {
+        rateLimitedWrites--;
+        scheduleMicrotask(
+          () =>
+              acknowledge(['OK', event.id, false, 'rate-limited: retry in 1s']),
+        );
+        return;
+      }
       final replace = replaceNextPublish;
       replaceNextPublish = null;
       stored.add(replace == null ? event : replace(event));
@@ -168,6 +180,11 @@ class SidebarRelay {
 
   Future<void> _answerHistory(String subId, List<String>? dTags) async {
     await holdHistory?.future;
+    final rejected = rejectHistoryFor;
+    if (rejected != null && (dTags?.contains(rejected) ?? false)) {
+      rejectHistoryFor = null;
+      return _reply(['CLOSED', subId, 'error: overloaded']);
+    }
     if (historyFailures > 0) {
       historyFailures--;
       return _reply(['CLOSED', subId, 'error: overloaded']);

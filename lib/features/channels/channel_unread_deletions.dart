@@ -17,15 +17,20 @@ extension _UnreadDeletions on ChannelsNotifier {
     final deleted = channelId == null
         ? _unscopedUnreadDeletedIds
         : _unreadDeletedIdsByChannel.putIfAbsent(channelId, () => {});
-    final targets = {
-      for (final tag in event.tags)
-        if (tag.length >= 2 && tag[0] == 'e') tag[1],
-    };
+    final targets = _deletionTargets(event);
     if (channelId != null) _removeSavedMessageTargets(channelId, targets);
     deleted.addAll(targets);
     while (deleted.length > _unreadCatchUpLimit) {
       deleted.remove(deleted.first);
     }
+    // A saved marker never occupied a slot in the relay history window.
+    _restoredMarkers.removeWhere((id, markers) {
+      if (channelId != null && id != channelId) return false;
+      final before = markers.length;
+      markers.removeWhere((key, _) => targets.contains(key));
+      if (before != markers.length) _observedUnreadRevisions.touch(id);
+      return markers.isEmpty;
+    });
     final channels = channelId == null
         ? _observedUnreadEventsByChannel.keys.toList()
         : [channelId];
@@ -63,10 +68,12 @@ extension _UnreadDeletions on ChannelsNotifier {
 
   void _applySavedMessageEdit(NostrEvent event, String channelId) {
     if (event.kind != EventKind.streamMessageEdit) return;
-    _removeSavedMessageTargets(channelId, {
+    final targets = {
       for (final tag in event.tags)
         if (tag.length >= 2 && tag[0] == 'e') tag[1],
-    }, edited: true);
+    };
+    pruneHomeFeedTargets(_lifecycleRef, targets);
+    _removeSavedMessageTargets(channelId, targets, edited: true);
   }
 
   void _removeSavedMessageTargets(

@@ -56,6 +56,7 @@ class ChannelSectionsManager {
   /// unpublished edits: what desktop imports once it saves a unified layout.
   late ChannelSectionStore _confirmed;
   ChannelSectionStore? _pendingBase;
+  SectionSubmission? _submitted;
 
   /// Desktop's unified layout head. Once one exists, desktop no longer reads
   /// `channel-sections` edits, so this manager stops making them.
@@ -81,6 +82,7 @@ class ChannelSectionsManager {
   bool _startupFetchSucceeded = false;
   bool _caughtUpSinceSubscribe = false;
   int _failedPreflights = 0;
+  int _failedWrites = 0;
   Future<void>? _syncInFlight;
   bool _syncAgain = false;
   int _subscriptionGeneration = 0;
@@ -110,6 +112,7 @@ class ChannelSectionsManager {
     final legacy = _storage.readWithPending(pubkey, relayUrl);
     _store = legacy.store;
     _pendingBase = legacy.pendingBase;
+    _submitted = legacy.submitted;
     _confirmed = _pendingBase ?? _store;
     final cached = _storage.readWorkspace(pubkey, relayUrl);
     if (cached != null) {
@@ -120,6 +123,7 @@ class ChannelSectionsManager {
         _workspaceEventId = cached.eventId;
         _store = _confirmed;
         _pendingBase = null;
+        _submitted = null;
       } on FormatException {
         // A record this build cannot read waits for the relay head.
       }
@@ -153,6 +157,7 @@ class ChannelSectionsManager {
     if (_disposed || !_remoteEnabled) return;
     if (_pendingBase != null && !_publishing && _publishDebounce == null) {
       _retriedOvertakenWrite = false;
+      _failedWrites = 0;
       _schedulePublish();
     }
     final revision = _localRevision;
@@ -367,6 +372,7 @@ class ChannelSectionsManager {
   void _editSections(ChannelSectionStore edited) {
     _pendingBase ??= _store;
     _store = edited;
+    _failedWrites = 0;
     _localRevision++;
     _retriedOvertakenWrite = false;
     _persist();
@@ -507,7 +513,16 @@ class ChannelSectionsManager {
       if (_isAfterCursor(event.createdAt, event.id)) {
         _lastRemoteCreatedAt = event.createdAt;
         _lastRemoteEventId = event.id;
-        final base = _pendingBase;
+        // Our own EVENT may beat its OK or arrive after a process restart.
+        // A reversal is an edit relative to the signed snapshot, even when
+        // it restores a value from the older pre-publish base.
+        final sent = _submitted;
+        final base = sent != null && sent.eventId == event.id
+            ? sent.store
+            : _pendingBase;
+        if (sent != null && !_isAfterCursor(sent.createdAt, sent.eventId)) {
+          _submitted = null;
+        }
         _store = base == null
             ? incoming
             : _store.applyLocalEdits(base, incoming);
@@ -544,6 +559,7 @@ class ChannelSectionsManager {
       _publishDebounce = null;
       final hadPending = _pendingBase != null;
       _pendingBase = null;
+      _submitted = null;
       if (hadPending || !identical(_store, _confirmed)) {
         _store = _confirmed;
         _persist();
@@ -608,7 +624,7 @@ class ChannelSectionsManager {
         read = await _fetchAndMerge(allowDisposed: true);
       }
       if (!read) {
-        _retryPublishLater();
+        _retryPublishLater(_failedPreflights++);
         return;
       }
       _failedPreflights = 0;
@@ -621,7 +637,7 @@ class ChannelSectionsManager {
       if (base == null) return;
       final submitted = _store;
       revision = _localRevision;
-      if (_samePreferences(base, submitted)) {
+      if (_submitted == null && _samePreferences(base, submitted)) {
         _pendingBase = null;
         _persist();
         return;
@@ -630,8 +646,7 @@ class ChannelSectionsManager {
       final ciphertext = _crypto.encrypt(payload);
       final createdAt = max(currentUnixSeconds(), _lastRemoteCreatedAt + 1);
 
-      String? signedId;
-      await _signedEventRelay.submit(
+      final ack = await _signedEventRelay.submit(
         kind: EventKind.readState,
         content: ciphertext,
         tags: [
@@ -639,7 +654,18 @@ class ChannelSectionsManager {
           ['t', 'channel-sections'],
         ],
         createdAt: createdAt,
-        onSigned: (event) => signedId = event.id,
+        onSigned: (event) async {
+          if (_disposed || !_editable || !_servesThisCommunity) return;
+          _submitted = (
+            eventId: event.id,
+            createdAt: createdAt,
+            store: submitted,
+          );
+          // Journal before sending: a reconnect can be the first confirmation.
+          if (!await _persist()) {
+            throw StateError('Could not save the pending section write.');
+          }
+        },
         // A unified head can arrive during the relay's rate-limit wait.
         mayPublish: () async =>
             (allowDisposed || !_disposed) &&
@@ -653,35 +679,52 @@ class ChannelSectionsManager {
         return;
       }
 
-      // Keep the cursor a coherent (created_at, id) pair so an OK that beats
-      // its own echo cannot make later same-second heads compare against a
-      // stale ID. A newer head learned during the await stays.
-      if (signedId != null && _isAfterCursor(createdAt, signedId!)) {
+      _failedWrites = 0;
+      final signedId = ack.id;
+      final duplicate =
+          ack.content == 'duplicate' ||
+          RelayReason.fromMessage(ack.content) == RelayReason.duplicate;
+      // A duplicate OK can mean that a peer's replaceable event won. The
+      // next preflight must read that head before we retire any local edits.
+      if (!duplicate && _isAfterCursor(createdAt, signedId)) {
         _lastRemoteCreatedAt = createdAt;
         _lastRemoteEventId = signedId;
       }
-      if (signedId != null &&
+      if (_submitted?.eventId == signedId) _submitted = null;
+      if (!duplicate &&
           createdAt == _lastRemoteCreatedAt &&
           signedId == _lastRemoteEventId) {
         _confirmed = submitted;
         final previous = _store;
-        final pending = _pendingBase;
-        // The acknowledged snapshot is the new base. Carry forward only edits
-        // that arrived while it was in flight.
-        _store = revision == _localRevision || pending == null
-            ? submitted
-            : _store.applyLocalEdits(pending, submitted);
+        // The relay accepted this exact snapshot. Changes since signing
+        // already live in the store, including deletions and undone edits.
+        if (revision == _localRevision) _store = submitted;
         _pendingBase = _samePreferences(_store, submitted) ? null : submitted;
         _persist();
         if (!_disposed && !_samePreferences(previous, _store)) _onChanged();
-      } else if (_pendingBase != null &&
-          revision == _localRevision &&
-          !_retriedOvertakenWrite) {
-        _retriedOvertakenWrite = true;
-        headOvertookWrite = true;
+      } else {
+        _persist();
+        if (_pendingBase != null &&
+            revision == _localRevision &&
+            !_retriedOvertakenWrite) {
+          _retriedOvertakenWrite = true;
+          headOvertookWrite = true;
+        }
       }
     } catch (error) {
       debugPrint('[ChannelSectionsManager] publish failed: $error');
+      final transient =
+          error is TimeoutException ||
+          error is SocketException ||
+          (error is RelayCallError &&
+              const {
+                RelayReason.rateLimited,
+                RelayReason.error,
+                RelayReason.timeout,
+              }.contains(error.reason));
+      if (transient && revision == _localRevision && _failedWrites < 5) {
+        _retryPublishLater(_failedWrites++);
+      }
     } finally {
       _publishing = false;
       if (_publishDebounce == null &&
@@ -691,10 +734,10 @@ class ChannelSectionsManager {
     }
   }
 
-  /// Retries a publish whose preflight read failed, backing off to 40s.
-  void _retryPublishLater() {
+  /// Retry transient reads and writes with a delay capped at 40 seconds.
+  void _retryPublishLater(int failures) {
     if (!_editable || _pendingBase == null || _publishDebounce != null) return;
-    final delay = Duration(seconds: 5 << min(_failedPreflights++, 3));
+    final delay = Duration(seconds: 5 << min(failures, 3));
     _publishDebounce = Timer(delay, () {
       _publishDebounce = null;
       unawaited(_publish());
@@ -709,9 +752,15 @@ class ChannelSectionsManager {
   }
 
   /// A retired manager never writes the prefs key its successor now owns.
-  void _persist() {
-    if (_disposed) return;
-    _storage.write(pubkey, relayUrl, _store, pendingBase: _pendingBase);
+  Future<bool> _persist() {
+    if (_disposed) return Future.value(false);
+    return _storage.write(
+      pubkey,
+      relayUrl,
+      _store,
+      pendingBase: _pendingBase,
+      submitted: _submitted,
+    );
   }
 
   List<ChannelSection> _sortedSections() {

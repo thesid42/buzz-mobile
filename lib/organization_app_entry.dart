@@ -9,8 +9,11 @@ import 'features/pairing/pairing_page.dart';
 import 'shared/auth/auth_provider.dart';
 import 'shared/community/community.dart';
 import 'shared/community/community_provider.dart';
+import 'shared/diagnostics/diagnostic_reporter.dart';
 import 'shared/hosted/account_identity_store.dart';
+import 'shared/hosted/builderlab_account.dart';
 import 'shared/hosted/hosted_relay_auth.dart';
+import 'shared/hosted/organization_join_failure.dart';
 import 'shared/hosted/organization_environment.dart';
 import 'shared/hosted/organization_sign_in.dart';
 import 'shared/hosted/organization_identity.dart';
@@ -39,13 +42,46 @@ class OrganizationAppEntry extends HookConsumerWidget {
       final entry = ref.read(selfHostedEntryProvider);
       final account = ref.read(organizationAccountProvider)!;
       final storage = ref.read(communityStorageProvider);
+      var step = OrganizationJoinStep.identityLookup;
+      String? bound;
+      // Reports name the request that failed during this attempt, not before.
+      account.lastUnavailableCause = null;
+      account.lastRejectedRequest = null;
+      // Read now: the identity sheet can report after this landing unmounts.
+      final reporter = ref.read(diagnosticReporterProvider);
+      // A failed session recheck can clear the verified account.
+      final session = account.account;
+      account.clearAssertedPubkey(session);
+      final lookup = RefusalEvidence();
+      void report(String cause, {StackTrace? stackTrace, DenialHint? hint}) {
+        reporter.reportError(
+          OrganizationJoinFailure(
+            step: step,
+            cause: cause,
+            hint: hint,
+            subject: session?.subject,
+            refusals: step == OrganizationJoinStep.identityLookup
+                ? lookup.refusals
+                : const [],
+            // A first join binds its key at the assertion.
+            pubkey: bound ?? account.assertedPubkeyFor(session),
+          ),
+          stackTrace ?? StackTrace.current,
+          operation: DiagnosticOperation.organizationJoin,
+        );
+        // The identity sheet can retry: its next failure names its own request.
+        account.lastUnavailableCause = null;
+        account.lastRejectedRequest = null;
+      }
+
       try {
-        final bound = await organizationBoundPubkey(account);
+        bound = await lookup.observe(() => organizationBoundPubkey(account));
         if (!current()) return;
         Community community;
         if (bound != null) {
           // The relay admits only the bound key: use this device's copy, or
           // the organization's backup of it. Never offer or create another.
+          step = OrganizationJoinStep.communityPrepare;
           try {
             community = await entry.prepare(
               relay: relay,
@@ -55,12 +91,19 @@ class OrganizationAppEntry extends HookConsumerWidget {
             );
           } on AccountIdentityFailure catch (error) {
             if (error != AccountIdentityFailure.absent) rethrow;
+            step = OrganizationJoinStep.keyRecovery;
             final nsec = await recoverOrganizationKey(account, bound);
             if (!current()) return;
             if (nsec == null) {
+              report(
+                account.lastRejectedRequest == null
+                    ? 'noMatchingBackup'
+                    : OrganizationJoinFailure.rejectedCause(account),
+              );
               joinFailed.value = _JoinFailure.notRestored;
               return;
             }
+            step = OrganizationJoinStep.communityPrepare;
             community = await entry.prepare(
               relay: relay,
               name: '',
@@ -69,6 +112,7 @@ class OrganizationAppEntry extends HookConsumerWidget {
             );
           }
         } else {
+          step = OrganizationJoinStep.communityPrepare;
           try {
             community = await entry.prepare(
               relay: relay,
@@ -82,11 +126,25 @@ class OrganizationAppEntry extends HookConsumerWidget {
             if (error != AccountIdentityFailure.absent || !context.mounted) {
               rethrow;
             }
-            await showSelfHostedEntry(context, relay: relay, name: '');
+            await showSelfHostedEntry(
+              context,
+              relay: relay,
+              name: '',
+              onJoinFailed: (error, stackTrace, admitting) {
+                step = admitting
+                    ? OrganizationJoinStep.admission
+                    : OrganizationJoinStep.communityPrepare;
+                report(
+                  OrganizationJoinFailure.causeOf(error, account),
+                  stackTrace: stackTrace,
+                );
+              },
+            );
             return;
           }
         }
         if (!current()) return;
+        step = OrganizationJoinStep.admission;
         await ref
             .read(authProvider.notifier)
             .authenticateWithCommunity(community, shouldContinue: current);
@@ -98,9 +156,25 @@ class OrganizationAppEntry extends HookConsumerWidget {
         )) {
           await entry.complete(community);
         }
-      } catch (error) {
+      } catch (error, stackTrace) {
         debugPrint('Organization community entry failed: $error');
-        if (context.mounted) joinFailed.value = _JoinFailure.failed;
+        if (context.mounted) {
+          final denial =
+              step == OrganizationJoinStep.identityLookup &&
+                  (error == AccountFailure.denied ||
+                      error == AccountFailure.accountSetupRequired)
+              ? lookup.lookupDenial(
+                  session?.buzzEnabled,
+                  setupRequired: error == AccountFailure.accountSetupRequired,
+                )
+              : null;
+          report(
+            denial?.cause ?? OrganizationJoinFailure.causeOf(error, account),
+            hint: denial?.hint,
+            stackTrace: stackTrace,
+          );
+          joinFailed.value = _JoinFailure.failed;
+        }
       } finally {
         if (context.mounted) joining.value = false;
       }

@@ -7,6 +7,7 @@ import 'package:nostr/nostr.dart' as nostr;
 import 'package:uuid/uuid.dart';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../features/age_gate/age_signal_provider.dart';
@@ -58,6 +59,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     Random? random,
     RelayQueryDecoder queryDecoder = decodeRelayQueryResponse,
     ReadStateSnapshotDecoder snapshotDecoder = decodeReadStateSnapshot,
+    AppLifecycleState? Function() lifecycleState = _noLifecycleState,
   }) : _httpQueryClient = RelayHttpQueryClient(
          client: httpClient,
          clientFactory: httpClientFactory,
@@ -71,11 +73,13 @@ class RelaySessionNotifier extends Notifier<SessionState> {
        _reconnectTimerFactory = reconnectTimerFactory,
        _random = random ?? Random(),
        _queryDecoder = queryDecoder,
-       _snapshotDecoder = snapshotDecoder;
+       _snapshotDecoder = snapshotDecoder,
+       _lifecycleState = lifecycleState;
 
   final RelayHttpQueryClient _httpQueryClient;
   final RelaySocketFactory _socketFactory;
   final DateTime Function() _now;
+  final AppLifecycleState? Function() _lifecycleState;
   final Duration Function() _elapsed;
   final RelayRateLimitGate _rateLimitGate;
   final RelayTimerFactory _retryTimerFactory;
@@ -165,6 +169,19 @@ class RelaySessionNotifier extends Notifier<SessionState> {
 
     ref.onDispose(_dispose);
 
+    // A launch with no scene (a notification reply while terminated) starts
+    // in the background, and no lifecycle event says so. Without this the
+    // socket would stay open after the work and the first open would skip
+    // its reconnect. Only these two states are background: a foreground
+    // launch can build the session while still `inactive`.
+    if (_backgroundedAt == null &&
+        switch (_lifecycleState()) {
+          AppLifecycleState.detached || AppLifecycleState.paused => true,
+          _ => false,
+        }) {
+      onAppPaused();
+    }
+
     // Auto-connect when authenticated and we have a signing key (NIP-42 AUTH).
     final isAuthenticated = auth.status == AuthStatus.authenticated;
     if (!_ageRestricted && isAuthenticated && config.nsec != null) {
@@ -187,6 +204,17 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     '/query',
     filters.map((filter) => filter.toJson()).toList(),
     timeout: timeout,
+  );
+
+  /// Optional migration reads may lose eligibility during hosted sign-in.
+  Future<List<NostrEvent>> queryWhileEligible(
+    List<NostrFilter> filters,
+    bool Function() eligible,
+  ) => _postForEvents(
+    '/query',
+    filters.map((f) => f.toJson()).toList(),
+    timeout: const Duration(seconds: 8),
+    eligible: eligible,
   );
 
   RelayConfig get _snapshotConfig => ref.read(relayConfigProvider);
@@ -261,6 +289,7 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     String path,
     Object payload, {
     required Duration timeout,
+    bool Function()? eligible,
   }) async {
     if (_disposed || _ageRestricted) {
       throw StateError('Relay session is unavailable');
@@ -290,7 +319,10 @@ class RelaySessionNotifier extends Notifier<SessionState> {
         config,
         inner: client,
         canSend: () =>
-            active() && !_disposed && generation == _contextGeneration,
+            active() &&
+            !_disposed &&
+            generation == _contextGeneration &&
+            (eligible == null || eligible()),
       ),
     );
     bool retired() =>
@@ -406,14 +438,22 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     resumeSince: resumeSince,
   );
 
-  Future<void Function()> _subscribe(
+  /// Registers a live subscription immediately and returns both its [cancel]
+  /// callback (usable before [ready] completes) and a [ready] future that
+  /// settles on EOSE, terminal CLOSED, or the startup timeout.
+  ({Future<void> ready, void Function() cancel}) subscribeLive(
     NostrFilter filter,
     void Function(NostrEvent) onEvent, {
     void Function(String message)? onClosed,
     void Function(RelaySubscriptionStatus status)? onStatusChanged,
     bool resumeSince = true,
-  }) async {
-    if (_disposed) throw StateError('Relay session is disposed');
+  }) {
+    if (_disposed) {
+      return (
+        ready: Future<void>.error(StateError('Relay session is disposed')),
+        cancel: () {},
+      );
+    }
     final subId = _nextSubId('l');
     final readyCompleter = Completer<void>();
 
@@ -431,22 +471,32 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     // The replay on connect sends it instead.
     if (_socketConnected) _sendLiveReq(subId, subscription);
 
-    try {
-      await readyCompleter.future.timeout(
-        const Duration(milliseconds: 500),
-        onTimeout: () {},
-      );
-    } catch (_) {
-      _liveSubscriptions.remove(subId);
-      _recentDeliveryKeys.removeWhere((key) => key.startsWith('$subId:'));
-      rethrow;
-    }
-    final liveSub = _liveSubscriptions[subId];
-    if (liveSub != null && liveSub.readyCompleter == readyCompleter) {
-      liveSub.readyCompleter = null;
+    var cancelled = false;
+    void cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      if (!readyCompleter.isCompleted) readyCompleter.complete();
+      _unsubscribe(subId);
     }
 
-    return () => _unsubscribe(subId);
+    final ready = () async {
+      try {
+        await readyCompleter.future.timeout(
+          const Duration(milliseconds: 500),
+          onTimeout: () {},
+        );
+      } catch (_) {
+        _liveSubscriptions.remove(subId);
+        _recentDeliveryKeys.removeWhere((key) => key.startsWith('$subId:'));
+        rethrow;
+      }
+      final liveSub = _liveSubscriptions[subId];
+      if (liveSub != null && liveSub.readyCompleter == readyCompleter) {
+        liveSub.readyCompleter = null;
+      }
+    }();
+
+    return (ready: ready, cancel: cancel);
   }
 
   /// Capture a fence for work whose authority must not cross a reconnect.
@@ -517,8 +567,12 @@ class RelaySessionNotifier extends Notifier<SessionState> {
 
   /// Force a reconnect (e.g., returning from background).
   Future<void> reconnect() async {
+    // Pending headers can finish while disconnect yields and schedule a retry.
+    final generation = ++_connectionGeneration;
+    _reconnectTimer?.cancel();
     _socketConnected = false;
     await _socket?.disconnect();
+    if (!_isActiveConnection(generation)) return;
     _reconnectDelayMs = _baseReconnectDelayMs;
     final config = ref.read(relayConfigProvider);
     await _connect(config);
@@ -561,6 +615,8 @@ class RelaySessionNotifier extends Notifier<SessionState> {
   }
 
   void _pauseNow() {
+    // Pending headers can finish after disconnect, before a channel exists.
+    _connectionGeneration++;
     _paused = true;
     _socketConnected = false;
     _resetLiveness();
@@ -646,7 +702,14 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     try {
       final auth = ref.read(hostedRelayAuthProvider);
       if (auth.protects(config)) {
-        socket.headers = await auth.headers(config, fresh: true);
+        socket.headers = await auth.headers(
+          config,
+          fresh: true,
+          isCurrentSocket: () =>
+              !_disposed &&
+              generation == _connectionGeneration &&
+              config.isSameCommunity(ref.read(relayConfigProvider)),
+        );
       }
       if (_disposed || generation != _connectionGeneration) return;
       await socket.connect();
@@ -695,6 +758,9 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     if (error is RelayAuthRejectedException ||
         (error is AccountFailure && error != AccountFailure.unavailable)) {
       _reconnectTimer?.cancel();
+      ref
+          .read(hostedRelayAuthProvider)
+          .connectionStopped(ref.read(relayConfigProvider));
       state = const SessionState(status: SessionStatus.disconnected);
       return;
     }
@@ -721,24 +787,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
       final config = ref.read(relayConfigProvider);
       _connect(config);
     });
-  }
-
-  /// Records when each subscription that was live on the closing connection
-  /// stopped being live, so the next replay can resume from there.
-  ///
-  /// Liveness ends at the last frame received, not at the close: after a
-  /// device sleep the loss is only noticed on wake, and nothing arrived in
-  /// between.
-  void _markLiveSubscriptionsClosed() {
-    final now = _now();
-    final inbound = _lastInboundAt;
-    final end = inbound == null || inbound.isAfter(now) ? now : inbound;
-    final closedAt = end.millisecondsSinceEpoch ~/ 1000;
-    for (final subscription in _liveSubscriptions.values) {
-      if (!subscription.liveOnConnection) continue;
-      subscription.liveOnConnection = false;
-      subscription.liveUntil = closedAt;
-    }
   }
 
   /// Replay all live subscriptions after a reconnect, with a time skew to
@@ -947,8 +995,9 @@ class RelaySessionNotifier extends Notifier<SessionState> {
           liveSub.callSite,
         );
       }
-      liveSub.onClosed?.call(message);
+      // Forget it first, so a cleanup run from onClosed sends no CLOSE.
       _removeLiveSubscription(subId, liveSub);
+      liveSub.onClosed?.call(message);
       return;
     }
     if (readyCompleter != null && !readyCompleter.isCompleted) {
@@ -1077,75 +1126,6 @@ class RelaySessionNotifier extends Notifier<SessionState> {
     }
   }
 
-  String _nextSubId(String prefix) {
-    _subIdCounter++;
-    return '$prefix-$_subIdCounter';
-  }
-
-  void _sendLiveReq(String subId, _LiveSubscription subscription) {
-    if (subscription.reqGeneration == _connectionGeneration) {
-      subscription.ambiguousGeneration = _connectionGeneration;
-    }
-    subscription.reqGeneration = _connectionGeneration;
-    _sendReq(subId, subscription.replayFilter);
-  }
-
-  void _sendReq(String subId, NostrFilter filter) {
-    _socket?.send(['REQ', subId, filter.toJson()]);
-  }
-
-  void _sendHeldHistory() {
-    for (final MapEntry(key: subId, value: sub)
-        in _historySubscriptions.entries) {
-      final filter = sub.heldFilter;
-      if (filter == null) continue;
-      sub.heldFilter = null;
-      _sendReq(subId, filter);
-    }
-  }
-
-  void _sendClose(String subId) {
-    _socket?.send(['CLOSE', subId]);
-  }
-
-  void _unsubscribe(String subId) {
-    final subscription = _liveSubscriptions[subId];
-    if (subscription != null) {
-      _removeLiveSubscription(subId, subscription);
-    }
-    _sendClose(subId);
-  }
-
-  void _removeLiveSubscription(String subId, _LiveSubscription subscription) {
-    if (_liveSubscriptions[subId] != subscription) return;
-    _liveSubscriptions.remove(subId);
-    _pendingClosedRetries.remove(subId);
-    subscription.closedRetryTimer?.cancel();
-    subscription.closedRetryTimer = null;
-    _recentDeliveryKeys.removeWhere((key) => key.startsWith('$subId:'));
-  }
-
-  void _resetClosedRetry(_LiveSubscription subscription) {
-    subscription.closedRetryAttempt = 0;
-    subscription.closedRetryTimer?.cancel();
-    subscription.closedRetryTimer = null;
-  }
-
-  void _cancelAllClosedRetries() {
-    _pendingClosedRetries.clear();
-    for (final subscription in _liveSubscriptions.values) {
-      subscription.closedRetryTimer?.cancel();
-      subscription.closedRetryTimer = null;
-    }
-  }
-
-  void _resetAllClosedRetries() {
-    _pendingClosedRetries.clear();
-    for (final subscription in _liveSubscriptions.values) {
-      _resetClosedRetry(subscription);
-    }
-  }
-
   void _cancelAllHistory(Object? error) {
     for (final entry in _historySubscriptions.values) {
       entry.timeout.cancel();
@@ -1199,5 +1179,9 @@ class RelaySessionNotifier extends Notifier<SessionState> {
 
 final relaySessionProvider =
     NotifierProvider<RelaySessionNotifier, SessionState>(
-      RelaySessionNotifier.new,
+      () => RelaySessionNotifier(
+        lifecycleState: () => WidgetsBinding.instance.lifecycleState,
+      ),
     );
+
+AppLifecycleState? _noLifecycleState() => null;

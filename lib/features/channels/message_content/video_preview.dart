@@ -19,6 +19,11 @@ class _MessageVideoPreview extends HookConsumerWidget {
     final opening = useRef(false);
     final aspectRatio = messageVideoAspectRatio(imeta?.aspectRatio);
     final posterUrl = imeta?.posterUrl;
+    final posterVariant = MediaVariant.covering(
+      messageMediaMaxWidth(context) * MediaQuery.devicePixelRatioOf(context),
+      imeta?.aspectRatio,
+      dataSaver: ref.watch(dataSaverProvider) ?? false,
+    );
 
     return Padding(
       padding: const EdgeInsets.only(top: Grid.half),
@@ -43,6 +48,7 @@ class _MessageVideoPreview extends HookConsumerWidget {
                       url: posterUrl,
                       auth: auth,
                       client: client,
+                      variant: posterVariant,
                     )
                   else
                     null,
@@ -88,6 +94,7 @@ class _MessageVideoPreview extends HookConsumerWidget {
                   if (posterUrl != null)
                     MediaImage(
                       url: posterUrl,
+                      variant: posterVariant,
                       fit: BoxFit.cover,
                       frameBuilder: (context, child, frame, synchronous) =>
                           frame != null || synchronous

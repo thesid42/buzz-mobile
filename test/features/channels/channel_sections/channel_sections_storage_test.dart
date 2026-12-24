@@ -1,8 +1,44 @@
+import 'dart:convert';
 import 'package:buzz/features/channels/channel_sections/channel_sections_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  const local = ChannelSectionStore(
+    sections: [ChannelSection(id: 'phone', name: 'Phone', order: 0)],
+  );
+  test(
+    'concurrent creations get distinct positions across repeated merges',
+    () {
+      const desktop = ChannelSectionStore(
+        sections: [ChannelSection(id: 'pc', name: 'Desktop', order: 0)],
+      );
+      const base = ChannelSectionStore();
+      final merged = local.applyLocalEdits(base, desktop);
+      expect(merged.sections.map((s) => s.order), [0, 1]);
+      expect(local.applyLocalEdits(base, merged).toJson(), merged.toJson());
+    },
+  );
+
+  test(
+    'a malformed pending base preserves the visible store and ignores its journal',
+    () async {
+      SharedPreferences.setMockInitialValues({
+        channelSectionsKey('me', 'https://relay.example'): jsonEncode({
+          ...local.toJson(),
+          'pending_base': {'version': 1, 'sections': 'bad'},
+          'submitted': {'event_id': 'invalid'},
+        }),
+      });
+      final cache = ChannelSectionsStorage(
+        await SharedPreferences.getInstance(),
+      ).readWithPending('me', 'https://relay.example');
+      expect(cache.store.toJson(), local.toJson());
+      expect(cache.pendingBase, isNull);
+      expect(cache.submitted, isNull);
+    },
+  );
+
   group('ChannelSection icon', () {
     test('round-trips through fromJson and toJson', () {
       const original = ChannelSection(

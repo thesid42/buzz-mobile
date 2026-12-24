@@ -2136,6 +2136,82 @@ void wholeBlobLanes(SharedPreferences Function() prefs) {
       },
     );
 
+    fakeAsyncTest('temporary section rejection retries without another edit', (
+      clock,
+    ) {
+      relay.rateLimitedWrites = 1;
+      start(clock).createSection('Keep');
+      clock.elapse(const Duration(seconds: 5));
+      expect(relay.published, hasLength(1));
+      expect(relay.stored, isEmpty);
+      clock.elapse(const Duration(seconds: 8));
+      expect(relay.published, hasLength(2));
+      expect(relay.stored.single.id, relay.published.last.id);
+    });
+
+    for (final confirmation in ['OK', 'echo', 'reconnect']) {
+      fakeAsyncTest('post-submit reversals survive $confirmation', (clock) {
+        relay.stored.add(
+          relay.event('channel-sections', blob('Work'), nowSeconds() - 10),
+        );
+        start(clock);
+        final held = relay.holdOk = Completer<void>();
+        m.createSection('Temp');
+        m.assignChannel('chat', 'Work');
+        m.renameSection('Work', 'Ops');
+        clock.elapse(const Duration(seconds: 5));
+        final sent = relay.published.single;
+        m.deleteSection(m.store.sections.last.id);
+        m.unassignChannel('chat');
+        m.renameSection('Work', 'Work');
+        if (confirmation == 'echo') {
+          relay.emit(sent);
+          clock.elapse(const Duration(milliseconds: 20));
+        } else if (confirmation == 'reconnect') {
+          m.dispose(flushPending: false);
+          start(clock);
+        }
+        relay.holdOk = null;
+        held.complete();
+        clock.flushMicrotasks();
+        expect(names(), ['Work']);
+        expect(m.store.assignments, isEmpty);
+        clock.elapse(const Duration(seconds: 6));
+        expect(relay.published, hasLength(2));
+        expect(relay.decrypt(relay.published.last), blob('Work'));
+        expect(
+          prefs().getString(prefs().getKeys().single),
+          jsonEncode(blob('Work')),
+        );
+      });
+    }
+
+    fakeAsyncTest(
+      'a duplicate OK without a live echo reconciles the winning head',
+      (clock) {
+        relay.replaceNextPublish = (own) =>
+            relay.event('channel-sections', blob('peer'), own.createdAt + 1);
+        start(clock).createSection('mine');
+        clock.elapse(const Duration(seconds: 5));
+        expect(
+          prefs().getString(prefs().getKeys().single),
+          contains('pending_base'),
+        );
+        clock.elapse(const Duration(seconds: 6));
+        expect(relay.published, hasLength(2));
+        final winner = relay.published.last;
+        expect(winner.createdAt, greaterThan(relay.stored.first.createdAt));
+        final retained = relay.decrypt(winner) as Map;
+        expect([
+          for (final s in retained['sections'] as List) s['name'],
+        ], unorderedEquals(['mine', 'peer']));
+        expect(
+          prefs().getString(prefs().getKeys().single),
+          jsonEncode(retained),
+        );
+      },
+    );
+
     fakeAsyncTest('a local edit during the OK wait still publishes', (clock) {
       relay.holdOk = Completer<void>();
       start(clock).createSection('mine');

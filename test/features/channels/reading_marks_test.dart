@@ -1,3 +1,4 @@
+import 'package:buzz/shared/relay/buzz_v1/activity_api.dart';
 import 'package:buzz/features/channels/reading_marks.dart';
 import 'package:buzz/features/channels/timeline_message.dart';
 import 'package:buzz/shared/read_state/read_state_provider.dart';
@@ -60,6 +61,83 @@ Map<String, int> _marks({
 );
 
 void main() {
+  test(
+    'relay marks use the visible scope and never advance a nested branch',
+    () {
+      final root = _msg('root', 10);
+      final reply = _msg(
+        'reply',
+        12,
+        parentId: root.id,
+        tags: const [
+          ['p', _self],
+        ],
+      );
+      List<Map<String, Object?>> dwell({
+        String? thread,
+        bool nested = false,
+        bool bottom = true,
+      }) {
+        final direct = <ReadIntent>[];
+        readingMarks(
+          readState: _state(),
+          channelId: _channel,
+          isDm: false,
+          currentPubkey: _self,
+          loaded: [root, reply],
+          visible: [reply],
+          bottom: bottom ? reply : null,
+          flat: true,
+          threadRootId: thread,
+          isRootThread: !nested,
+          onRelayRead: direct.addAll,
+        );
+        return direct.map((m) => m.toWire()).toList();
+      }
+
+      final system = TimelineMessage(
+        id: 'status',
+        isSystem: true,
+        pubkey: 'alice',
+        createdAt: 14,
+        content: '',
+        systemEvent: const SystemEvent(
+          type: SystemEventType.huddleStarted,
+          ephemeralChannelId: 'room',
+        ),
+      );
+      final saved = <ReadIntent>[];
+      readingMarks(
+        readState: _state(),
+        channelId: _channel,
+        isDm: false,
+        currentPubkey: _self,
+        loaded: [root, reply, system],
+        visible: [system],
+        bottom: system,
+        onRelayRead: saved.addAll,
+      );
+      expect(
+        saved.single.toWire(),
+        ReadIntent.markThrough(_channel, root.id).toWire(),
+      );
+      final mention = ReadIntent.markRead(
+        _channel,
+        reply.id,
+        rootId: root.id,
+      ).toWire();
+      expect(dwell(bottom: false), [mention]);
+      expect(dwell(thread: root.id, nested: true), [mention]);
+      expect(dwell(), [
+        ReadIntent.markThrough(_channel, root.id).toWire(),
+        mention,
+      ]);
+      expect(
+        dwell(thread: root.id).first,
+        ReadIntent.markThrough(_channel, reply.id, rootId: root.id).toWire(),
+      );
+    },
+  );
   test('hidden endings never advance catch-up past the visible row', () {
     final bottom = _msg('visible', 100);
     final end = TimelineMessage(
@@ -467,6 +545,26 @@ void main() {
       expect(linked(0.2, 0.8), isTrue);
       expect(linked(-1, 0.1), isFalse);
       expect(linked(0.9, 2), isFalse);
+    });
+
+    test('reads nothing when the header and composer leave no room', () {
+      // A landscape keyboard can leave the header's bottom below the
+      // composer's top, so the area runs backwards.
+      for (final linked in [false, true]) {
+        bool readable(double leading, double trailing) => isReadableRow(
+          ItemPosition(
+            index: 0,
+            itemLeadingEdge: leading,
+            itemTrailingEdge: trailing,
+          ),
+          start: 0.6,
+          end: 0.4,
+          linked: linked,
+        );
+        expect(readable(0.1, 0.5), isFalse);
+        expect(readable(0.45, 0.55), isFalse);
+        expect(readable(-1, 2), isFalse);
+      }
     });
   });
 

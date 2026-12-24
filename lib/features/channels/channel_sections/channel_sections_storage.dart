@@ -104,10 +104,25 @@ class ChannelSectionStore {
     for (final id in before.keys) {
       if (!local.containsKey(id)) merged.remove(id);
     }
+    final usedOrders = {for (final row in merged.values) row.order};
+    var nextOrder = usedOrders.isEmpty
+        ? 0
+        : usedOrders.reduce((a, b) => a > b ? a : b) + 1;
     for (final edited in sections) {
       final previous = before[edited.id];
       if (previous == null) {
-        merged[edited.id] = edited;
+        if (merged.containsKey(edited.id)) continue;
+        final order = usedOrders.contains(edited.order)
+            ? nextOrder
+            : edited.order;
+        usedOrders.add(order);
+        if (order >= nextOrder) nextOrder = order + 1;
+        merged[edited.id] = ChannelSection(
+          id: edited.id,
+          name: edited.name,
+          icon: edited.icon,
+          order: order,
+        );
         continue;
       }
       final nameChanged = edited.name != previous.name;
@@ -141,6 +156,13 @@ class ChannelSectionStore {
   }
 }
 
+/// A signed write can reach the relay even when its OK never reaches us.
+typedef SectionSubmission = ({
+  String eventId,
+  int createdAt,
+  ChannelSectionStore store,
+});
+
 typedef WorkspaceHead = ({String plaintext, int createdAt, String eventId});
 
 class ChannelSectionsStorage {
@@ -152,13 +174,21 @@ class ChannelSectionsStorage {
       readWithPending(pubkey, relayUrl).store;
 
   /// The cached store and its pre-edit base are persisted in the same record.
-  ({ChannelSectionStore store, ChannelSectionStore? pendingBase})
+  ({
+    ChannelSectionStore store,
+    ChannelSectionStore? pendingBase,
+    SectionSubmission? submitted,
+  })
   readWithPending(String pubkey, String relayUrl) {
     // The shared entry may hold another community's groups, and the relay
     // copy is authoritative, so drop it rather than let one community claim it.
     _prefs.remove(legacyChannelSectionsKey(pubkey));
     final raw = _prefs.getString(channelSectionsKey(pubkey, relayUrl));
-    const empty = (store: ChannelSectionStore(), pendingBase: null);
+    const empty = (
+      store: ChannelSectionStore(),
+      pendingBase: null,
+      submitted: null,
+    );
     if (raw == null || raw.isEmpty) return empty;
 
     try {
@@ -167,11 +197,36 @@ class ChannelSectionsStorage {
         return empty;
       }
       final pending = parsed['pending_base'];
+      final base =
+          pending is Map<String, dynamic> &&
+              pending['version'] == 1 &&
+              pending['sections'] is List &&
+              pending['assignments'] is Map
+          ? ChannelSectionStore.fromJson(pending)
+          : null;
+      SectionSubmission? submitted;
+      if (parsed['submitted']
+          case {
+            'event_id': final String eventId,
+            'created_at': final int createdAt,
+            'store': final Map<String, dynamic> snapshot,
+          }
+          when base != null &&
+              eventId.length == 64 &&
+              createdAt > 0 &&
+              snapshot['version'] == 1 &&
+              snapshot['sections'] is List &&
+              snapshot['assignments'] is Map) {
+        submitted = (
+          eventId: eventId,
+          createdAt: createdAt,
+          store: ChannelSectionStore.fromJson(snapshot),
+        );
+      }
       return (
         store: ChannelSectionStore.fromJson(parsed),
-        pendingBase: pending is Map<String, dynamic>
-            ? ChannelSectionStore.fromJson(pending)
-            : null,
+        pendingBase: base,
+        submitted: submitted,
       );
     } catch (_) {
       return empty;
@@ -212,17 +267,24 @@ class ChannelSectionsStorage {
   String _workspaceKey(String pubkey, String relayUrl) =>
       '${channelSectionsKey(pubkey, relayUrl)}:workspaces';
 
-  void write(
+  Future<bool> write(
     String pubkey,
     String relayUrl,
     ChannelSectionStore store, {
     ChannelSectionStore? pendingBase,
+    SectionSubmission? submitted,
   }) {
-    _prefs.setString(
+    return _prefs.setString(
       channelSectionsKey(pubkey, relayUrl),
       jsonEncode({
         ...store.toJson(),
         if (pendingBase != null) 'pending_base': pendingBase.toJson(),
+        if (pendingBase != null && submitted != null)
+          'submitted': {
+            'event_id': submitted.eventId,
+            'created_at': submitted.createdAt,
+            'store': submitted.store.toJson(),
+          },
       }),
     );
   }

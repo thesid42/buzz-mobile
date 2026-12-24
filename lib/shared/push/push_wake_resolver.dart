@@ -155,6 +155,7 @@ class PushWakeResult {
     this.failedCommunityIds = const [],
     this.interrupted = false,
     this.unreported = false,
+    this.relayBusy = false,
   });
 
   /// Every eligible unshown message, newest first, within the caps.
@@ -173,6 +174,12 @@ class PushWakeResult {
   /// no later wake finds it, and the caller shows its generic notification
   /// beside any others. Unlike [incomplete], a retry can't recover it.
   final bool unreported;
+
+  /// Whether a relay turned away a community's read because it was busy
+  /// (HTTP 503). That community's messages may be waiting even when other
+  /// communities returned notifications, so the caller keeps its generic
+  /// notification beside them until a later wake reads it.
+  final bool relayBusy;
 
   /// Whether the wake could not look everywhere. With no [notifications] the
   /// caller shows its generic notification, so the wake is never silent.
@@ -316,8 +323,11 @@ Future<PushWakeResult> resolvePushWake({
           avatars: avatars,
           timeouts: timeouts,
           clock: clock,
-        ).catchError((Object _) {
+        ).catchError((Object error) {
           run.failed.add(community.id);
+          if (error is RelayException && error.statusCode == 503) {
+            run.relayBusy = true;
+          }
         }),
     ];
     await Future.any([Future.wait(tasks), deadline.future]);
@@ -347,6 +357,7 @@ Future<PushWakeResult> resolvePushWake({
       notifications: capPushWakeNotifications(run.notifications),
       failedCommunityIds: run.failed.toSet().toList()..sort(),
       unreported: unreported,
+      relayBusy: run.relayBusy,
     );
   } finally {
     timer.cancel();
@@ -374,6 +385,7 @@ class _WakeRun {
   /// the wake ends before the community does.
   final claimed = <String, List<PushWakeNotification>>{};
   bool closed = false;
+  bool relayBusy = false;
   final _clock = Stopwatch()..start();
 
   /// Whether the wake's budget is spent, by [PushWakeTimeouts.total] or
@@ -433,19 +445,23 @@ Future<void> _resolveCommunity(
   // identity header, so it is read once for the wake, under its deadline.
   final extraHeaders = await relayHeaders?.call(community) ?? const {};
 
-  Future<List<NostrEvent>> query(
-    List<Map<String, dynamic>> filters, {
-    required Duration timeout,
-  }) async {
+  Future<http.Response> post(
+    Uri url,
+    Object payload,
+    Duration timeout,
+    int maxBytes,
+  ) async {
     // Whatever a request is allowed, it ends with the wake: once the budget
     // is spent nothing is sent.
     final left = run.remaining(timeouts);
     if (run.expired(timeouts) || left == Duration.zero) {
       throw TimeoutException('The wake has no time left');
     }
-    final body = utf8.encode(jsonEncode(filters));
+    final body = utf8.encode(jsonEncode(payload));
     final request = http.Request('POST', url)
+      ..followRedirects = false
       ..headers.addAll({
+        ...extraHeaders,
         'Authorization': buildNip98AuthHeader(
           method: 'POST',
           url: url.toString(),
@@ -454,21 +470,33 @@ Future<void> _resolveCommunity(
           pubkey: mine,
         ),
         'Content-Type': 'application/json',
-        'Accept-Encoding': 'gzip',
-        ...extraHeaders,
+        'Accept-Encoding': url.path == '/query' ? 'gzip' : 'identity',
       })
       ..bodyBytes = body;
     // An untrusted relay can't make the wake buffer or inflate more than the
     // cap, however small its compressed answer is.
     final response = await client.sendBounded(
       request,
-      maxBytes: pushWakeMaxResponseBytes,
+      maxBytes: maxBytes,
       timeout: timeout < left ? timeout : left,
       call: RelayCall.query,
     );
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw RelayException(response.statusCode, '');
     }
+    return response;
+  }
+
+  Future<List<NostrEvent>> query(
+    List<Map<String, dynamic>> filters, {
+    required Duration timeout,
+  }) async {
+    final response = await post(
+      url,
+      filters,
+      timeout,
+      pushWakeMaxResponseBytes,
+    );
     final events = parseRelayQueryEvents(
       response.bodyBytes,
       response.headers['content-type'],
@@ -627,6 +655,42 @@ Future<void> _resolveCommunity(
         ? a.event.createdAt.compareTo(b.event.createdAt)
         : a.event.id.compareTo(b.event.id),
   );
+
+  final installation =
+      community.pushSubscriptionState.eligibilityInstallationId;
+  if (installation != null && selected.isNotEmpty) {
+    if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(installation)) {
+      throw const FormatException('Invalid lease installation');
+    }
+    final allowed = <String>{};
+    // Validate every batch before the first claim. An error in a later
+    // batch must not leave a partially presented community.
+    for (var i = 0; i < selected.length; i += 64) {
+      final ids = selected.skip(i).take(64).map((e) => e.event.id).toList();
+      final response = await post(
+        url.resolve('/buzz/v1/push/eligible'),
+        {'installation_id': installation, 'event_ids': ids},
+        timeouts.request,
+        8192,
+      );
+      final body = jsonDecode(utf8.decode(response.bodyBytes));
+      if (response.statusCode != 200 ||
+          body is! Map ||
+          body['eligible_event_ids'] is! List) {
+        throw const FormatException('Invalid push eligibility response');
+      }
+      var previous = -1;
+      for (final id in body['eligible_event_ids'] as List) {
+        final index = id is String ? ids.indexOf(id) : -1;
+        if (index <= previous) {
+          throw const FormatException('Invalid eligibility subset');
+        }
+        previous = index;
+        allowed.add(ids[index]);
+      }
+    }
+    selected.removeWhere((e) => !allowed.contains(e.event.id));
+  }
 
   if (run.closed) return;
   final work = () async {

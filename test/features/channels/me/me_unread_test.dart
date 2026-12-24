@@ -14,7 +14,7 @@ import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
 import 'package:buzz/features/channels/me/me_page.dart';
 import 'package:buzz/features/channels/me/me_unread_provider.dart';
-import 'package:buzz/features/channels/unread_badge/observed_unread_event.dart';
+import 'package:buzz/shared/read_state/observed_unread_event.dart';
 import 'package:buzz/features/home/home_page.dart';
 import 'package:buzz/shared/me/me_assistants.dart';
 import 'package:buzz/shared/me/me_groups.dart';
@@ -337,7 +337,7 @@ void main() {
     testWidgets(
       'Solo retains row unread without section or tab dots after loading=$loading',
       (tester) async {
-        SharedPreferences.setMockInitialValues({});
+        SharedPreferences.setMockInitialValues({'inbox.optionsTip.v2': true});
         final prefs = await SharedPreferences.getInstance();
         final channels = _Channels();
         final reads = _Reads(empty: loading, ready: !loading);
@@ -412,11 +412,13 @@ void main() {
           FontWeight.w600,
         );
         expect(find.bySemanticsLabel('solo, unread'), findsOneWidget);
+        // The section heading, beside the Workspace filter chip.
         expect(find.text('Project'), findsOneWidget);
-        expect(find.bySemanticsLabel('See all Project'), findsOneWidget);
-        await tester.tap(find.text('Unread'));
-        await tester.pumpAndSettle();
-        expect(find.text('solo').hitTestable(), findsNothing);
+        expect(find.text('Workspace'), findsOneWidget);
+        // The unread chat stays in its own section; there is no Unread one.
+        expect(find.bySemanticsLabel('See all Project'), findsNothing);
+        expect(find.text('Unread'), findsNothing);
+        expect(find.text('solo').hitTestable(), findsOneWidget);
         expect(
           find.byKey(const ValueKey('solo-section-unread-Project')),
           findsNothing,

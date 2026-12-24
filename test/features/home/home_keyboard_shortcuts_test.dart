@@ -6,7 +6,7 @@ import 'package:buzz/features/agents/agents_page.dart';
 import 'package:buzz/features/channels/channel.dart';
 import 'package:buzz/features/channels/channel_detail_page.dart';
 import 'package:buzz/features/channels/channels_provider.dart';
-import 'package:buzz/features/channels/unread_badge/observed_unread_event.dart';
+import 'package:buzz/shared/read_state/observed_unread_event.dart';
 import 'package:buzz/features/channels/me/me_section.dart';
 import 'package:buzz/features/home/home_page.dart';
 import 'package:buzz/features/home/messages_navigation_bar.dart';
@@ -239,12 +239,48 @@ void main() {
         LogicalKeyboardKey.keyA,
         modifiers: [mod, LogicalKeyboardKey.shiftLeft],
       );
+      // Activity is a tab, so the shortcut selects it instead of pushing a
+      // second page.
+      MessagesNavigationBar tabs() => tester.widget<MessagesNavigationBar>(
+        find.byType(MessagesNavigationBar),
+      );
+      expect(tabs().selectedTab, MobileTab.activity);
       expect(find.byType(ActivityPage), findsOneWidget);
-      await chord(LogicalKeyboardKey.bracketLeft, modifiers: [mod]);
-      expect(find.byType(ActivityPage), findsNothing);
+      tabs().selectTab(MobileTab.messages);
+      await tester.pumpAndSettle();
 
       await chord(LogicalKeyboardKey.comma, modifiers: [mod]);
       expect(find.text('Settings destination'), findsOneWidget);
+      if (platform == TargetPlatform.android) {
+        // A committed predictive Back closes Settings, not the chat it covers.
+        final chat = pane.selectedId;
+        expect(chat, isNotNull);
+        Future<void> backGesture(String method, [Object? arguments]) =>
+            tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+              'flutter/backgesture',
+              const StandardMethodCodec().encodeMethodCall(
+                MethodCall(method, arguments),
+              ),
+              (_) {},
+            );
+        await backGesture('startBackGesture', {
+          'touchOffset': [0.0, 400.0],
+          'progress': 0.0,
+          'swipeEdge': 0,
+        });
+        await backGesture('updateBackGestureProgress', {
+          'touchOffset': [120.0, 400.0],
+          'progress': 0.6,
+          'swipeEdge': 0,
+        });
+        await tester.pump();
+        await backGesture('commitBackGesture');
+        await tester.pumpAndSettle();
+        expect(find.text('Settings destination'), findsNothing);
+        expect(pane.selectedId, chat);
+        await chord(LogicalKeyboardKey.comma, modifiers: [mod]);
+        expect(find.text('Settings destination'), findsOneWidget);
+      }
       await chord(LogicalKeyboardKey.bracketLeft, modifiers: [mod]);
       expect(find.text('Settings destination'), findsNothing);
 
@@ -413,6 +449,8 @@ class _ReadState extends ReadStateNotifier {
     int unixTimestamp, {
     bool clearForcedMessages = false,
     bool explicit = false,
+    bool fromReadingDwell = false,
+    bool fromOpen = false,
   }) => state = state.copyWithContext(contextId, unixTimestamp);
 }
 

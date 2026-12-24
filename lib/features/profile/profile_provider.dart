@@ -1,11 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
-import 'package:flutter/widgets.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
-import '../../shared/crypto/nip_oa.dart';
+import '../../shared/profile/profile_event_parser.dart';
 import '../../shared/profile/user_cache_provider.dart';
 import '../../shared/profile/user_profile.dart';
 import '../../shared/relay/relay.dart';
@@ -18,58 +16,10 @@ class ProfileCommunityChangedException extends StateError {
     : super('Profile update cancelled because the active community changed.');
 }
 
-/// Keeps a freshly saved animated avatar local until its remote first frame is
-/// ready, preserving the editor-to-profile visual handoff.
-@immutable
-class ProfileAvatarHandoff {
-  /// Creates a local handoff for [avatarUrl].
-  const ProfileAvatarHandoff({
-    required this.avatarUrl,
-    required this.animation,
-    required this.poster,
-  });
-
-  /// The persisted animated-avatar descriptor this handoff belongs to.
-  final String avatarUrl;
-
-  /// The locally encoded animation shown while remote media warms up.
-  final Uint8List animation;
-
-  /// The locally encoded poster used when motion is disabled.
-  final Uint8List poster;
-}
-
-/// Owns the temporary local avatar shown across the save route transition.
-class ProfileAvatarHandoffNotifier extends Notifier<ProfileAvatarHandoff?> {
-  @override
-  ProfileAvatarHandoff? build() {
-    ref.watch(relayConfigProvider);
-    return null;
-  }
-
-  /// Starts a handoff for a freshly published animated avatar.
-  void show(ProfileAvatarHandoff handoff) => state = handoff;
-
-  /// Clears the handoff once the matching remote animation is ready.
-  void clear(String avatarUrl) {
-    if (state?.avatarUrl == avatarUrl) state = null;
-  }
-
-  /// Clears a handoff superseded by a non-animated avatar save.
-  void clearAny() => state = null;
-}
-
-/// The freshly saved local animated avatar, while its remote copy warms up.
-final profileAvatarHandoffProvider =
-    NotifierProvider<ProfileAvatarHandoffNotifier, ProfileAvatarHandoff?>(
-      ProfileAvatarHandoffNotifier.new,
-    );
-
 /// The current user's profile (kind:0 metadata) loaded over the relay
 /// WebSocket. Returns null when no nsec is configured or when the user has
 /// not yet published a profile.
 class ProfileNotifier extends AsyncNotifier<UserProfile?> {
-  Map<String, dynamic> _metadata = {};
   bool _hasHydrated = false;
   int _lastCreatedAt = 0;
   Future<void> _patchQueue = Future.value();
@@ -112,7 +62,6 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
     final myPk = context.pubkey;
     if (myPk == null) {
       _requireCurrentWriteContext(context);
-      _metadata = {};
       _lastCreatedAt = 0;
       _hasHydrated = true;
       return null;
@@ -122,24 +71,13 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
     final events = await session.fetchHistory(NostrFilters.profile(myPk));
     if (events.isEmpty) {
       _requireCurrentWriteContext(context);
-      _metadata = {};
       _lastCreatedAt = 0;
       _hasHydrated = true;
       return null;
     }
     final latest = _latestProfileEvent(events)!;
-    final metadata = _decodeProfileMetadata(latest);
-    final data = ProfileData.fromEvent(latest);
-    final profile = UserProfile(
-      pubkey: data.pubkey,
-      displayName: data.displayName,
-      avatarUrl: data.avatarUrl,
-      about: data.about,
-      nip05Handle: data.nip05,
-      ownerPubkey: verifiedOaOwnerPubkey(latest.tags, data.pubkey),
-    );
+    final profile = parseProfileEvent(latest).profile;
     _requireCurrentWriteContext(context);
-    _metadata = metadata;
     _lastCreatedAt = latest.createdAt;
     _hasHydrated = true;
     return profile;
@@ -250,18 +188,8 @@ class ProfileNotifier extends AsyncNotifier<UserProfile?> {
       throw StateError('Profile changed before the update could be confirmed.');
     }
 
-    _metadata = nextMetadata;
     _lastCreatedAt = createdAt;
-    final profile = UserProfile(
-      pubkey: pubkey,
-      displayName:
-          _metadata['display_name'] as String? ?? _metadata['name'] as String?,
-      avatarUrl: _metadata['picture'] as String?,
-      about: _metadata['about'] as String?,
-      nip05Handle: _metadata['nip05'] as String?,
-      ownerPubkey: verifiedOaOwnerPubkey(submittedEvent.tags, pubkey),
-    );
-    state = AsyncData(profile);
+    state = AsyncData(parseProfileEvent(submittedEvent).profile);
     // Record the confirmed event order with the profile so an older batch
     // completing after this save cannot replace it.
     ref.read(userCacheProvider.notifier).cacheProfileEvent(submittedEvent);

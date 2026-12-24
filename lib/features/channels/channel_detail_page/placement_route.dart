@@ -6,6 +6,7 @@ enum ChannelRoutePlacement { lookup, ordinary, solo, unresolved }
 /// Resolves Solo placement at the destination, including Activity/deep links.
 class ChannelDetailPage extends HookConsumerWidget {
   final Channel channel;
+  final MembershipAuthorityStore? openingAuthorities;
   final bool personalChat;
 
   /// Caller identity; known Solo organization always takes precedence.
@@ -23,6 +24,7 @@ class ChannelDetailPage extends HookConsumerWidget {
   const ChannelDetailPage({
     super.key,
     required this.channel,
+    this.openingAuthorities,
     this.personalChat = false,
     this.placement = ChannelRoutePlacement.lookup,
     this.initialAssistant,
@@ -35,18 +37,43 @@ class ChannelDetailPage extends HookConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final details = ref.watch(channelDetailsProvider(channel.id)).value;
+    // Directly constructed pages also bind once. A root route may survive
+    // a community switch and must never seed the replacement store.
+    final authorities = useMemoized(() {
+      if (openingAuthorities != null) return openingAuthorities!;
+      final store = ref.read(membershipAuthorityStoreProvider);
+      store.acceptChannel(channel);
+      return store;
+    }, [openingAuthorities, channel.id]);
+    final details = ref
+        .watch(channelDetailsProvider((authorities, channel.id)))
+        .value;
     final current = details == null ? channel : channel.mergeDetails(details);
     // A forum reply opened from Home shows the post's thread, not the channel.
     final forumThread =
         current.isForum && focusComposer && initialThreadRootId != null;
-    final (:messageTarget, :pendingTarget) = useOpenChannelRoute(
+    final (
+      :messageTarget,
+      :pendingTarget,
+      :timelineHosted,
+    ) = useOpenChannelRoute(
       ref,
       channel.id,
       registers: !forumThread,
       initialMessageId: initialMessageId,
       initialThreadRootId: initialThreadRootId,
     );
+    // A resolved initial thread takes over this page, keeping its route. The
+    // channel is unmounted, so it stops following and formatting its timeline.
+    final inPlaceThread = useState<Widget?>(null);
+    final thread = inPlaceThread.value;
+    // Keeps the channel's huddle stream while a thread shows in place, so
+    // opening the channel from the thread's title reads no history again. A
+    // Home forum reply never shows the channel, so it opens no stream.
+    if (!forumThread) {
+      ref.listen(huddleLifecycleProvider(channel.id), (_, _) {});
+    }
+    if (thread != null) return CoveredRouteKeyboardInsets(child: thread);
     if (forumThread) {
       return CoveredRouteKeyboardInsets(
         child: ForumThreadPage(
@@ -83,6 +110,7 @@ class ChannelDetailPage extends HookConsumerWidget {
       child: _ResolvedChannelDetailPage(
         key: ValueKey((channel.id, placed)),
         channel: current,
+        openingAuthorities: authorities,
         personalChat: placed,
         welcomeAgent: current.isDm
             ? ref.watch(bestieWelcomeProvider(channel.id))
@@ -96,10 +124,33 @@ class ChannelDetailPage extends HookConsumerWidget {
         initialThreadRootId: initialThreadRootId,
         messageTarget: messageTarget,
         pendingTarget: pendingTarget,
+        showThreadInPlace: (thread) {
+          timelineHosted.value = false;
+          inPlaceThread.value = thread;
+        },
         targetsAwaitWindow: targetsAwaitWindow,
         initialThreadRouteBehavior: initialThreadRouteBehavior,
         focusComposer: focusComposer,
       ),
     );
   }
+}
+
+Channel? _watchListedChannel(
+  WidgetRef ref,
+  String channelId, {
+  required bool ignoreStreamActivity,
+}) {
+  Channel? findChannel(AsyncValue<List<Channel>> channels) =>
+      channels.value?.where((channel) => channel.id == channelId).firstOrNull;
+
+  if (!ignoreStreamActivity) {
+    return ref.watch(channelsProvider.select(findChannel));
+  }
+  ref.watch(
+    channelsProvider.select(
+      (channels) => findChannel(channels)?.detailPageMetadata,
+    ),
+  );
+  return findChannel(ref.read(channelsProvider));
 }

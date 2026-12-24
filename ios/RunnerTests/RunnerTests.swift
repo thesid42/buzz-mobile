@@ -8,6 +8,79 @@ import XCTest
 
 class RunnerTests: XCTestCase {
 
+  func testAccessibilityScrollViewsLeaveTheStatusBarTapToFlutter() throws {
+    // A renamed or re-parented engine class would silently bring the dropped tap back.
+    let engineClass = try XCTUnwrap(
+      NSClassFromString(SemanticsScrollToTop.engineClassName) as? UIScrollView.Type)
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+
+    // UIKit drops the tap when two scroll views in a window ask for it. These
+    // tests run hosted in the app, whose launch has already installed the override.
+    let semantic = engineClass.init(frame: .zero)
+    let other = UIScrollView()
+    XCTAssertTrue(semantic.scrollsToTop)
+    window.addSubview(semantic)
+    window.addSubview(other)
+    XCTAssertFalse(semantic.scrollsToTop)
+    XCTAssertTrue(other.scrollsToTop, "only the accessibility views give it up")
+  }
+
+  func testCompactTitleStaysCenteredWhenItFitsAndSlidesClearOfTheAvatarWhenNot() {
+    // A 402-point phone: one 44-point avatar on the left, two buttons right.
+    let bounds: ClosedRange<CGFloat> = (16 + 52 + 8)...(402 - 16 - 96 - 8)
+    let center: CGFloat = 201
+
+    // Fits centered: exactly the frame it always had.
+    XCTAssertEqual(CompactTitlePlacement.x(width: 80, center: center, within: bounds), 161)
+
+    // Too wide to center past the buttons: slides left, ends at the buttons' gap.
+    let wide: CGFloat = 180
+    let x = CompactTitlePlacement.x(width: wide, center: center, within: bounds)
+    XCTAssertLessThan(x, center - wide / 2)
+    XCTAssertEqual(x + wide, bounds.upperBound)
+    XCTAssertGreaterThanOrEqual(x, bounds.lowerBound)
+
+    // Wider than all the free space: pinned at the avatar's gap.
+    XCTAssertEqual(CompactTitlePlacement.x(width: 400, center: center, within: bounds), bounds.lowerBound)
+  }
+
+  func testAvatarVideoPlaysOnlyCdnClipsAndRegularFilesInTheCaches() throws {
+    let manager = FileManager.default
+    let base = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? manager.removeItem(at: base) }
+    let caches = base.appendingPathComponent("Library/Caches", isDirectory: true)
+    let clips = caches.appendingPathComponent("communities/c/media/s", isDirectory: true)
+    try manager.createDirectory(at: clips, withIntermediateDirectories: true)
+    let clip = clips.appendingPathComponent("clip.mp4")
+    try Data([0]).write(to: clip)
+    let outside = base.appendingPathComponent("outside.mp4")
+    try Data([0]).write(to: outside)
+    let link = clips.appendingPathComponent("link.mp4")
+    try manager.createSymbolicLink(at: link, withDestinationURL: outside)
+    let outsideDir = base.appendingPathComponent("outside", isDirectory: true)
+    try manager.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+    try Data([0]).write(to: outsideDir.appendingPathComponent("x.mp4"))
+    try manager.createSymbolicLink(
+      at: caches.appendingPathComponent("dirlink"), withDestinationURL: outsideDir)
+    func allowed(_ url: String) -> Bool {
+      AvatarVideoSource.assetURL(url, cachesDirectory: caches) != nil
+    }
+
+    XCTAssertTrue(allowed("https://dwwgwmfqqjotj.cloudfront.net/avatars/a/hevc/x/x-1.mp4"))
+    XCTAssertTrue(allowed(clip.absoluteString))
+    XCTAssertFalse(allowed("https://example.com/x.mp4"))
+    XCTAssertFalse(allowed("http://dwwgwmfqqjotj.cloudfront.net/x.mp4"))
+    XCTAssertFalse(allowed(outside.absoluteString))
+    XCTAssertFalse(allowed(link.absoluteString), "a symlink out of the caches")
+    XCTAssertFalse(allowed(clips.absoluteString), "a directory")
+    XCTAssertFalse(
+      allowed(caches.absoluteString + "missing/../dirlink/x.mp4"),
+      "a directory symlink out of the caches after a missing component")
+    XCTAssertFalse(allowed(clips.appendingPathComponent("../../../../../outside.mp4").absoluteString))
+    XCTAssertFalse(allowed(clips.appendingPathComponent("missing.mp4").absoluteString))
+    XCTAssertFalse(AvatarVideoSource.assetURL(clip.absoluteString, cachesDirectory: nil) != nil)
+  }
+
   @MainActor
   func testAttachmentDismissalReleasesOwnerWithoutDelegateCallbackOnce() throws {
     guard #available(iOS 26.0, *) else { throw XCTSkip("Requires iOS 26") }
@@ -237,7 +310,7 @@ class RunnerTests: XCTestCase {
     window.rootViewController = root
     // Present only once the new root's view is in the key window: UIKit
     // drops a presentation from a controller that is not in a window yet.
-    await fulfillment(of: [keyWindowReady(window, showing: root)], timeout: 5)
+    await waitUntilKey(window, showing: root)
     let temporary = UIViewController()
     let presented = expectation(description: "Temporary native modal appeared")
     root.present(temporary, animated: false) { presented.fulfill() }
@@ -471,26 +544,23 @@ class RunnerTests: XCTestCase {
   func testNativeRemovalConfirmationUsesDestructiveAlertAndCancelsOnce() async throws {
     let messenger = NavigationTestMessenger()
     let parent = UIViewController()
-    let window = UIWindow(frame: UIScreen.main.bounds)
-    window.windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-    window.rootViewController = parent
     parent.view.backgroundColor = .systemBackground
-    window.makeKeyAndVisible()
+    let window = try await keyWindow(showing: parent)
     defer { window.isHidden = true }
     let coordinator = NativeConfirmationDialogCoordinator(messenger: messenger, parentViewController: parent)
+    defer { withExtendedLifetime(coordinator) {} }
     let arguments: [String: Any] = ["title": "Remove community?",
       "message": "Are you sure you want to remove “Alpha”? You can pair with it again later.",
       "confirmLabel": "Remove", "cancelLabel": "Cancel", "dark": false]
     var replies: [Bool] = []
     let completed = expectation(description: "Native confirmation dismissed")
     messenger.invoke("present", arguments: arguments) {
+      XCTAssertNil(parent.presentedViewController, "The reply must follow dismissal")
       if let value = $0 as? Bool { replies.append(value); completed.fulfill() }
     }
     let alert = try XCTUnwrap(parent.presentedViewController as? UIAlertController)
-    if let transition = alert.transitionCoordinator {
-      await withCheckedContinuation { continuation in
-        transition.animate(alongsideTransition: nil) { _ in continuation.resume() }
-      }
+    await waitUntil("the alert finished presenting") {
+      alert.viewIfLoaded?.window != nil && !alert.isBeingPresented && alert.transitionCoordinator == nil
     }
     XCTAssertEqual(alert.preferredStyle, .alert)
     XCTAssertEqual(alert.title, "Remove community?")
@@ -510,9 +580,14 @@ class RunnerTests: XCTestCase {
     attachment.name = "Native remove community alert"
     attachment.lifetime = .keepAlways
     add(attachment)
-    coordinator.cancel()
-    coordinator.cancel()
-    await fulfillment(of: [completed], timeout: 10)
+    // Exercise real dismissal without waiting for the simulator's animation clock.
+    coordinator.cancel(animated: false)
+    coordinator.cancel(animated: false)
+    let waited = await XCTWaiter().fulfillment(of: [completed], timeout: 10)
+    XCTAssertEqual(waited, .completed, """
+      No reply: alert dismissing \(alert.isBeingDismissed), still presented \(parent.presentedViewController != nil), \
+      window key \(window.isKeyWindow), scene state \(window.windowScene?.activationState.rawValue ?? -1)
+      """)
     XCTAssertNil(parent.presentedViewController)
     XCTAssertEqual(replies, [false])
   }
@@ -865,7 +940,6 @@ class RunnerTests: XCTestCase {
 
   @MainActor
   func testCompactConversationLabelsFitAccessibilityXXXL() async throws {
-    guard #available(iOS 17.0, *) else { return }
     for subtitle in ["36 members", "Online"] {
       let parent = UIViewController()
       parent.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
@@ -1083,6 +1157,37 @@ class RunnerTests: XCTestCase {
   }
 
   @MainActor
+  func testDuoSetButton() throws {
+    let parent = UIViewController()
+    let window = UIWindow(frame: UIScreen.main.bounds)
+    window.windowScene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    window.rootViewController = parent
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    let messenger = NavigationTestMessenger()
+    let factory = IosNavigationBarFactory(messenger: messenger, parent: parent)
+    let bar = factory.create(
+      withFrame: CGRect(x: 0, y: 0, width: 498, height: 68),
+      viewIdentifier: 999982,
+      arguments: ["title": "Appearance", "horizontalControls": true])
+    let view = bar.view()
+    parent.view.addSubview(view)
+    messenger.configure(["title": "Appearance", "horizontalControls": true,
+                         "centerTitleInPane": true, "titleInsetRight": 76.0,
+                         "actions": [["id": "0", "label": "Set", "enabled": true]]])
+    view.layoutIfNeeded()
+    let button = try XCTUnwrap(descendants(of: view).compactMap { $0 as? UIButton }
+      .first { $0.currentTitle == "Set" })
+    let frame = button.convert(button.bounds, to: view)
+    XCTAssertTrue(view.bounds.inset(by: UIEdgeInsets(top: 0, left: 0, bottom: 0, right: 76)).contains(frame))
+    XCTAssertGreaterThanOrEqual(frame.height, 44)
+    let hit = try XCTUnwrap(view.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil) as? UIButton)
+    XCTAssertTrue(hit === button)
+    hit.sendActions(for: .touchUpInside)
+    XCTAssertEqual(messenger.actions, ["0"])
+  }
+
+  @MainActor
   func testDuoConversationUsesNativeSoftEdgeWithoutExpandingHitArea() throws {
     let parent = UIViewController()
     let window = UIWindow(frame: UIScreen.main.bounds)
@@ -1286,10 +1391,7 @@ class RunnerTests: XCTestCase {
         viewIdentifier: 999992, arguments: ["title": "Home", "largeTitle": true, "alignCollapsedTitleToLeading": leadingTitle])
       parent.view.addSubview(bar.view())
       parent.view.layoutIfNeeded()
-      let metricsReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-        messenger.metrics != nil
-      }, object: nil)
-      await fulfillment(of: [metricsReady], timeout: 5)
+      await waitUntil("the bar reports its metrics") { messenger.metrics != nil }
       let navigation = try XCTUnwrap(parent.children.first as? UINavigationController)
       let metrics = try XCTUnwrap(messenger.metrics)
       let expanded = try XCTUnwrap(metrics["expandedHeight"] as? Double)
@@ -1326,34 +1428,25 @@ class RunnerTests: XCTestCase {
       bar.view().layoutIfNeeded()
       XCTAssertLessThan(title.textColor.cgColor.alpha, 0.6)
       messenger.scroll(to: boundary)
-      // The host app can hold the main thread past the whole fade, so check the
-      // animation itself rather than sampling its presentation mid-flight.
+      // The compact title crossfades with the scroll rather than on a timer,
+      // so a quick flick back up fades it out with the finger.
       let mask = try XCTUnwrap(centeredTitle.layer.mask)
       XCTAssertFalse(mask.bounds.isEmpty)
-      XCTAssertEqual(mask.opacity, 1)
-      let fade = try XCTUnwrap(mask.animation(forKey: "titleFade") as? CABasicAnimation,
-                               "Collapsing must fade the compact title in")
-      XCTAssertEqual(fade.keyPath, "opacity")
-      XCTAssertEqual((fade.fromValue as? NSNumber)?.floatValue, 0)
-      XCTAssertEqual((fade.toValue as? NSNumber)?.floatValue, 1)
-      // A band around the 0.18 s design value: a near-zero duration is a snap.
-      XCTAssertGreaterThanOrEqual(fade.duration, 0.1)
-      XCTAssertLessThanOrEqual(fade.duration, 0.5)
+      XCTAssertTrue(mask.animationKeys()?.isEmpty ?? true, "The compact title must follow the scroll, not a timer")
+      XCTAssertEqual(mask.opacity, 1, accuracy: 0.01)
       XCTAssertEqual(title.textColor.cgColor.alpha, 0, accuracy: 0.01)
       if leadingTitle {
         XCTAssertEqual(centeredTitle.convert(centeredTitle.bounds, to: bar.view()).minX, initialTitleX, accuracy: 0.5)
       }
-      messenger.scroll(to: boundary * 0.7)
-      XCTAssertNil(mask.animation(forKey: "titleFade"), "Reversing must cancel the fade")
+      messenger.scroll(to: boundary * 0.8)
+      XCTAssertGreaterThan(mask.opacity, 0.1)
+      XCTAssertLessThan(mask.opacity, 0.9, "Reversing must fade the compact title out with the scroll")
+      messenger.scroll(to: boundary * 0.5)
 
-      // Core Animation may still be rendering intermediate opacity when the
-      // nominal duration elapses, especially on a busy CI simulator.
       func assertCompactTitleOpacity(_ expected: Float, file: StaticString = #filePath, line: UInt = #line) async {
-        let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-          mask.animation(forKey: "titleFade") == nil &&
-            abs(visibleOpacity(of: centeredTitle) - expected) <= 0.01
-        }, object: nil)
-        await fulfillment(of: [settled], timeout: 5)
+        await waitUntil("the compact title settles at opacity \(expected)", file: file, line: line) {
+          abs(visibleOpacity(of: centeredTitle) - expected) <= 0.01
+        }
         XCTAssertEqual(visibleOpacity(of: centeredTitle), expected, accuracy: 0.01, file: file, line: line)
       }
 
@@ -1687,6 +1780,165 @@ class RunnerTests: XCTestCase {
       decoded.frameLength,
       AVAudioFrameCount(HuddleAudioFormats.frameSamples)
     )
+  }
+
+  func testHuddlePeerPlaybackWaitsForEngineAndRendersQueuedAudio() throws {
+    let engine = AVAudioEngine()
+    let format = try HuddleAudioFormats.makePCM()
+    let frames = AVAudioFrameCount(HuddleAudioFormats.frameSamples)
+    try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: frames)
+    var now: TimeInterval = 0
+    var advanceAfterClockRead: TimeInterval = 0
+    let playback = try HuddlePeerPlayback(engine: engine, pcmFormat: format) {
+      defer {
+        now += advanceAfterClockRead
+        advanceAfterClockRead = 0
+      }
+      return now
+    }
+    defer {
+      playback.release(from: engine)
+      engine.stop()
+    }
+    let player = try XCTUnwrap(engine.attachedNodes.compactMap { $0 as? AVAudioPlayerNode }.first)
+    let healthyPlayback = try HuddlePeerPlayback(engine: engine, pcmFormat: format, now: { now })
+    defer { healthyPlayback.release(from: engine) }
+    let healthyPlayer = try XCTUnwrap(
+      engine.attachedNodes.compactMap { $0 as? AVAudioPlayerNode }.first { $0 !== player })
+    let encoder = try HuddleOpusEncoder()
+    let samples = (0..<Int(frames)).map {
+      Float(sin(2 * .pi * 440 * Double($0) / format.sampleRate))
+    }
+    let packetCount = 3
+    func enqueueFrames(
+      _ sequences: Range<Int>, into playback: HuddlePeerPlayback, peerIndex: Int = 1
+    ) throws {
+      for sequence in sequences {
+        playback.enqueue(
+          HuddleRemoteOpusPacket(
+            peerIndex: peerIndex,
+            sequence: sequence,
+            timestamp48k: Int64(sequence * Int(frames)),
+            levelDbov: -20,
+            opus: try encoder.encode(samples)
+          )
+        )
+      }
+    }
+    try enqueueFrames(0..<(packetCount - 1), into: playback)
+    try engine.start()
+    try playback.drainOne()
+    XCTAssertFalse(try playback.resume(), "New peers wait for three packets before starting.")
+    engine.stop()
+    try enqueueFrames((packetCount - 1)..<packetCount, into: playback)
+
+    for _ in 0..<packetCount {
+      try playback.drainOne()
+    }
+    XCTAssertFalse(try playback.resume())
+    XCTAssertFalse(player.isPlaying)
+
+    let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames))
+    func rendersAudio() throws -> Bool {
+      XCTAssertEqual(try engine.renderOffline(frames, to: output), .success)
+      let channel = try XCTUnwrap(output.floatChannelData?[0])
+      let rendered = UnsafeBufferPointer(start: channel, count: Int(output.frameLength))
+      return rendered.contains { abs($0) > 0.01 }
+    }
+    // A playing node can deliver scheduled buffers after the first offline reads.
+    // Keep the retry clock frozen and pull only audio already scheduled by the test.
+    func waitForScheduledAudio() throws -> Bool {
+      let deadline = ContinuousClock.now + .seconds(1)
+      while ContinuousClock.now < deadline {
+        Thread.sleep(forTimeInterval: 0.01)
+        if try rendersAudio() { return true }
+      }
+      return false
+    }
+    func drainUntilAudible() throws -> Bool {
+      for _ in 0..<4 {
+        try playback.drainOne()
+        if try rendersAudio() { return true }
+      }
+      return try waitForScheduledAudio()
+    }
+
+    try engine.start()
+    // A disconnected player raises an AVFAudio exception even while the engine runs.
+    engine.disconnectNodeOutput(player)
+    try enqueueFrames(0..<packetCount, into: healthyPlayback, peerIndex: 2)
+    var healthyAudio = false
+    for attempt in 0..<packetCount {
+      now = Double(attempt) * 0.25
+      try HuddleAudioEngine.drainPlaybackTick(playbacks: [playback, healthyPlayback])
+      let audible = try rendersAudio()
+      healthyAudio = healthyAudio || audible
+    }
+    XCTAssertTrue(engine.isRunning)
+    XCTAssertFalse(player.isPlaying)
+    XCTAssertTrue(
+      try healthyAudio || waitForScheduledAudio(),
+      "The other peer should render audio during a retry streak.")
+    healthyPlayer.stop()
+
+    engine.connect(player, to: engine.mainMixerNode, format: format)
+    now = 0.6
+    try playback.drainOne()
+    XCTAssertFalse(player.isPlaying, "Reconnecting the player must not bypass the cooldown.")
+    now = 0.75
+    XCTAssertTrue(
+      try drainUntilAudible(), "Failed starts must leave queued packets available to render.")
+
+    engine.stop()
+    try enqueueFrames(packetCount..<(2 * packetCount), into: playback)
+    try playback.drainOne()
+    try HuddleAudioEngine.recoverPlayback(on: engine, playbacks: [playback, healthyPlayback]) {
+      engine.prepare()
+      try engine.start()
+    }
+    XCTAssertTrue(try drainUntilAudible(), "An already-playing peer should be audible after restart.")
+    for _ in 0..<packetCount { try playback.drainOne() }
+
+    // Leave the jitter queue empty and stop only the node, so no pause clears retry state.
+    now = 2
+    player.stop()
+    engine.disconnectNodeOutput(player)
+    advanceAfterClockRead = 5 // Simulate a start call that takes longer than the retry window.
+    try HuddleAudioEngine.recoverPlayback(on: engine, playbacks: [playback]) {
+      XCTFail("The engine is already running.")
+    }
+    XCTAssertFalse(player.isPlaying)
+    engine.connect(player, to: engine.mainMixerNode, format: format)
+    now = 7.125
+    try playback.drainOne()
+    XCTAssertFalse(player.isPlaying)
+    now = 7.25
+    try playback.drainOne()
+    XCTAssertTrue(player.isPlaying, "A retry started during recovery should run without queued packets.")
+
+    // A fresh failure follows the successful retry without an intervening pause or drain.
+    now = 9
+    player.stop()
+    engine.disconnectNodeOutput(player)
+    try enqueueFrames((2 * packetCount)..<(3 * packetCount), into: playback)
+    try HuddleAudioEngine.recoverPlayback(on: engine, playbacks: [playback]) {
+      XCTFail("The engine is already running.")
+    }
+    now = 9.75
+    try playback.drainOne()
+    healthyPlayback.pause()
+    try enqueueFrames(packetCount..<(2 * packetCount), into: healthyPlayback, peerIndex: 2)
+    now = 10
+    XCTAssertThrowsError(
+      try HuddleAudioEngine.drainPlaybackTick(playbacks: [playback, healthyPlayback])
+    ) { error in
+      guard let mediaError = error as? HuddleNativeMediaError, case .invalidState = mediaError else {
+        XCTFail("Expected invalid playback state, got \(error)")
+        return
+      }
+      XCTAssertEqual(mediaError.errorDescription, "iOS could not start Huddle playback.")
+    }
+    XCTAssertFalse(healthyPlayer.isPlaying, "The terminal failure should end the tick.")
   }
 
   func testHuddleAudioLevelsReportDbovWithoutPersistingAudio() {
@@ -2053,14 +2305,37 @@ class RunnerTests: XCTestCase {
     XCTAssertNotNil(UIImage(data: sanitized))
   }
 
-  func testEncodeJpegScrubsUIKitOutput() throws {
-    let fixture = try fixtureData(named: "UIKitEncoded", extension: "jpg")
-    let image = try XCTUnwrap(UIImage(data: fixture))
-
+  func testEncodeJpegScrubsMetadataAndFitsTheRelayPixelLimit() throws {
+    let source = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 6000, height: 5000))
+    let image = UIImage(ciImage: source, scale: 2, orientation: .right)
     let encoded = try XCTUnwrap(MediaSanitizer.encodeJpeg(image))
-
     try assertMatchesRelayImageMetadataPolicy(encoded, mimeType: "image/jpeg")
-    XCTAssertNotNil(UIImage(data: encoded))
+    let size = try XCTUnwrap(UIImage(data: encoded)).size
+    XCTAssertTrue((24_980_000...25_000_000).contains(size.width * size.height))
+    XCTAssertEqual(size.height / size.width, 1.2, accuracy: 0.001)
+  }
+
+  func testImageConversionQueueRunsWorkInOrderOffMainAndCompletesOnMain() {
+    XCTAssertTrue(Thread.isMainThread)
+    let conversions = ImageConversionQueue()
+    var completions: [(name: String, ranOffMain: Bool, queue: String)] = []
+    let completed = expectation(description: "Both conversions completed")
+    completed.expectedFulfillmentCount = 2
+
+    for name in ["first", "second"] {
+      conversions.run({
+        (name, !Thread.isMainThread, String(cString: __dispatch_queue_get_label(nil)))
+      }) { value in
+        XCTAssertTrue(Thread.isMainThread)
+        completions.append(value)
+        completed.fulfill()
+      }
+    }
+
+    wait(for: [completed], timeout: 10)
+    XCTAssertEqual(completions.map(\.name), ["first", "second"])
+    XCTAssertEqual(completions.map(\.ranOffMain), [true, true])
+    XCTAssertEqual(Set(completions.map(\.queue)), [ImageConversionQueue.label])
   }
 
   func testSanitizeDisplayP3ImagePreservesRenderedColorInSRGB() throws {
@@ -2557,15 +2832,12 @@ extension XCTestCase {
   @MainActor
   func keyWindow(showing root: UIViewController) async throws -> UIWindow {
     // The scene can still be activating when the first test runs.
-    let activeScene = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-      self.foregroundActiveScene() != nil
-    }, object: nil)
-    await fulfillment(of: [activeScene], timeout: 5)
+    await waitUntil("a scene is foreground active") { self.foregroundActiveScene() != nil }
     let scene = try XCTUnwrap(foregroundActiveScene())
     let window = UIWindow(windowScene: scene)
     window.rootViewController = root
     window.makeKeyAndVisible()
-    await fulfillment(of: [keyWindowReady(window, showing: root)], timeout: 5)
+    await waitUntilKey(window, showing: root)
     return window
   }
 
@@ -2599,12 +2871,15 @@ extension XCTestCase {
     }
   }
 
-  /// Fulfilled once `window` is the key window and shows `root`'s view.
+  /// Returns once `window` is the key window and shows `root`'s view.
   @MainActor
-  func keyWindowReady(_ window: UIWindow, showing root: UIViewController) -> XCTestExpectation {
-    XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+  func waitUntilKey(
+    _ window: UIWindow, showing root: UIViewController,
+    file: StaticString = #filePath, line: UInt = #line
+  ) async {
+    await waitUntil("the test window is key and shows its root", file: file, line: line) {
       window.isKeyWindow && root.viewIfLoaded?.window === window
-    }, object: nil)
+    }
   }
 }
 

@@ -1,3 +1,4 @@
+import 'package:buzz/shared/widgets/profile_workspace.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' as ui;
@@ -150,11 +151,14 @@ class IosNavigationBar extends HookConsumerWidget {
     this.standaloneLargeTitle = false,
     this.horizontalControls = false,
     this.centerTitleInPane = false,
+    this.coverPortrait = false,
     this.titleInsets = EdgeInsets.zero,
     this.alignCollapsedTitleToLeading = false,
     this.prefersSoftTopEdge = false,
     this.leadingTitleRowTop,
+    this.leadingTitleRowLift = 0,
     this.compactTitleClearance,
+    this.compactTitleLeadingClearance,
     this.leadingTitleTopPadding = 24,
     this.leading,
     this.actions = const [],
@@ -197,6 +201,7 @@ class IosNavigationBar extends HookConsumerWidget {
 
   /// Centers compact titles within a pane that already excludes the Duo rail.
   final bool centerTitleInPane;
+  final bool coverPortrait;
 
   /// Content-area insets for a title whose backdrop spans the whole window.
   final EdgeInsets titleInsets;
@@ -204,8 +209,17 @@ class IosNavigationBar extends HookConsumerWidget {
   final bool prefersSoftTopEdge;
   final double? leadingTitleRowTop;
 
+  /// How far Flutter shifts this view while the large title is expanded,
+  /// easing to zero as it collapses. The leading compact title cancels it.
+  final double leadingTitleRowLift;
+
   /// Space Flutter's controls take at each side of the compact title row.
   final double? compactTitleClearance;
+
+  /// Space Flutter's leading control takes, when narrower than
+  /// [compactTitleClearance]. A compact title that can't center between
+  /// equal clearances slides toward this side instead of truncating.
+  final double? compactTitleLeadingClearance;
   final double leadingTitleTopPadding;
   final IosNavigationAction? leading;
   final List<IosNavigationAction> actions;
@@ -222,10 +236,11 @@ class IosNavigationBar extends HookConsumerWidget {
     final viewKey = useMemoized(GlobalKey.new);
     final reportedSlot = useState<({int layout, Rect rect})?>(null);
     final layoutCounter = useRef(0);
-    final portraitHeader = IosNavigationMetrics.of(context).portraitHeaderFor(
-      View.of(context).physicalSize / View.of(context).devicePixelRatio,
-    );
-    final inlinePortrait = portraitHeader != null && titleAvatars.isNotEmpty;
+    final portraitHeader = IosNavigationMetrics.of(
+      context,
+    ).portraitHeaderFor(ProfileWorkspace.windowSizeOf(context));
+    final inlinePortrait =
+        (portraitHeader != null || coverPortrait) && titleAvatars.isNotEmpty;
     final portraitLayout = useMemoized(() => ++layoutCounter.value, [
       inlinePortrait,
       portraitHeader,
@@ -383,6 +398,7 @@ class IosNavigationBar extends HookConsumerWidget {
     final payload = <String, Object?>{
       'title': title,
       'inlinePortrait': inlinePortrait,
+      'coverPortrait': coverPortrait,
       'portraitLayout': portraitLayout,
       'titleMaxWidth': titleMaxWidth,
       'portraitTopPadding': portraitTopPadding,
@@ -420,7 +436,9 @@ class IosNavigationBar extends HookConsumerWidget {
       'alignCollapsedTitleToLeading': alignCollapsedTitleToLeading,
       'prefersSoftTopEdge': prefersSoftTopEdge,
       'leadingTitleRowTop': leadingTitleRowTop,
+      'leadingTitleRowLift': leadingTitleRowLift,
       'compactTitleClearance': compactTitleClearance,
+      'compactTitleLeadingClearance': compactTitleLeadingClearance,
       'leadingTitleTopPadding': leadingTitleTopPadding,
       'back': onBack != null,
       'leading': leading == null ? null : encodeAction(leading!, 'leading'),
@@ -546,6 +564,8 @@ class IosNavigationBar extends HookConsumerWidget {
             report(true);
           } on PlatformException catch (error) {
             debugPrint('Native navigation configuration failed: $error');
+          } on MissingPluginException {
+            // The native view went away while the call was in flight.
           }
         }());
       }
@@ -559,10 +579,13 @@ class IosNavigationBar extends HookConsumerWidget {
         final current = channel.value;
         if (current != null) {
           unawaited(
-            current.invokeMethod<void>(
-              'scroll',
-              (offset?.value ?? 0).clamp(0.0, double.infinity),
-            ),
+            current
+                .invokeMethod<void>(
+                  'scroll',
+                  (offset?.value ?? 0).clamp(0.0, double.infinity),
+                )
+                // The native view can go away while the call is in flight.
+                .onError<MissingPluginException>((_, _) {}),
           );
         }
       }
@@ -573,6 +596,13 @@ class IosNavigationBar extends HookConsumerWidget {
     }, [channel.value, offset, collapseRange]);
 
     final route = ModalRoute.of(context);
+    // Create the native bar once its route has been current. A page first
+    // built under another route (Home, while the join flow still covers it)
+    // would otherwise create its bar there and keep it through the reveal,
+    // which can leave iOS with an empty accessibility tree. Once created, the
+    // bar stays while later routes cover it.
+    final created = useRef(false);
+    if (route == null || route.isCurrent) created.value = true;
     useEffect(() {
       var active = true;
       Future<void> restoreOnReveal() async {
@@ -595,6 +625,8 @@ class IosNavigationBar extends HookConsumerWidget {
           await current.invokeMethod<void>('prepareForReveal');
         } on PlatformException catch (error) {
           debugPrint('Native navigation reveal failed: $error');
+        } on MissingPluginException {
+          // The native view went away while the call was in flight.
         }
       }
 
@@ -625,18 +657,20 @@ class IosNavigationBar extends HookConsumerWidget {
       };
     }, [channel.value, offset, collapseRange, route]);
 
-    final nativeBar = UiKitView(
-      key: viewKey,
-      viewType: viewType,
-      creationParams: {
-        ...payload,
-        if (largeTitle) 'initialScrollOffset': offset?.value ?? 0.0,
-      },
-      creationParamsCodec: const StandardMessageCodec(),
-      onPlatformViewCreated: (id) {
-        channel.value = MethodChannel('$viewType/$id');
-      },
-    );
+    final Widget nativeBar = !created.value
+        ? const SizedBox.expand()
+        : UiKitView(
+            key: viewKey,
+            viewType: viewType,
+            creationParams: {
+              ...payload,
+              if (largeTitle) 'initialScrollOffset': offset?.value ?? 0.0,
+            },
+            creationParamsCodec: const StandardMessageCodec(),
+            onPlatformViewCreated: (id) {
+              channel.value = MethodChannel('$viewType/$id');
+            },
+          );
     return Stack(
       fit: StackFit.expand,
       children: [

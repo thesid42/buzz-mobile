@@ -3,14 +3,19 @@ import AVFoundation
 import BuzzPushKit
 import DeclaredAgeRange
 import Flutter
+import MapKit
 import UIKit
 import UserNotifications
 import os.log
 
 @main
-@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+@objc class AppDelegate: FlutterAppDelegate {
+  /// Shared by the scene and background actions. Whichever needs Dart first
+  /// starts it, and disconnecting the scene tears it down.
+  private var flutterEngine: FlutterEngine?
   private var nativeMessagePresentationCoordinator: NativeMessagePresentationCoordinator?
   private var mediaUploadChannel: FlutterMethodChannel?
+  private let imageConversionQueue = ImageConversionQueue()
   private var pushChannel: FlutterMethodChannel?
   private let apnsRegistrationBuffer = APNsRegistrationBuffer()
   private let pushNavigationBuffer = BuzzPushNavigationBuffer()
@@ -42,7 +47,6 @@ import os.log
   private var privateStorageChannel: FlutterMethodChannel?
   private var shareSuggestions: ShareSuggestions?
   private var qrScannerChannel: FlutterMethodChannel?
-  private var inlinePhotoPickerSupportChannel: FlutterMethodChannel?
   private var ageSignalChannel: FlutterMethodChannel?
   var requestPlatformAgeSignal: @MainActor (UIViewController) async throws -> [String: Any] =
     AppDelegate.platformAgeSignal
@@ -53,8 +57,10 @@ import os.log
   private var conversationMenu: ConversationMenu?
   private var nativePhotoZoomCoordinator: NativePhotoZoomCoordinator?
   private var nativeAttachmentPopoverCoordinator: NativeAttachmentPopoverCoordinator?
+  private var profileSheets: ProfileSheetPresenter?
   private var nativeEmojiPickerCoordinator: NativeEmojiPickerCoordinator?
   private var nativeCreateChannelSheetCoordinator: NativeCreateChannelSheetCoordinator?
+  private var activityFiltersChannel: FlutterMethodChannel?
   private var nativeChannelActionsSheetCoordinator: NativeChannelActionsSheetCoordinator?
   private var nativeAddMembersSheetCoordinator: NativeAddMembersSheetCoordinator?
   private var nativeConfirmationDialogCoordinator: NativeConfirmationDialogCoordinator?
@@ -67,6 +73,7 @@ import os.log
   private var browserAuthBridge: BuzzBrowserAuthBridge?
   private var deviceTranscriptionPlugin: DeviceTranscriptionPlugin?
   private var huddleMediaPlugin: HuddleMediaPlugin?
+  private var dataSaverPlugin: DataSaverPlugin?
 
   override func application(
     _ application: UIApplication,
@@ -74,29 +81,111 @@ import os.log
   ) -> Bool {
     // Age checking and notification restoration run asynchronously from
     // Flutter. No age-related storage or platform request may delay launch.
+    SemanticsScrollToTop.install()
     UNUserNotificationCenter.current().delegate = self
     BuzzNotificationReplyBridge.registerCategory()
+    QuickSendBridge.shared.startEngine = { [weak self] in self?.ensureEngine() }
+    // Starting Flutter before a window scene connects can stall frame delivery
+    // on an unfolded iPhone Duo. Let makeFlutterViewController start the engine
+    // during scene connection. Quick sends and notification actions can still
+    // start it directly when iOS launches us without a scene.
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 
-  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
-    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
-    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "BuzzAvatarVideo") {
-      registrar.register(AvatarVideoFactory(messenger: registrar.messenger()), withId: "buzz/avatar-video")
+  @discardableResult
+  func ensureEngine() -> FlutterEngine {
+    if let flutterEngine { return flutterEngine }
+    let engine = FlutterEngine(name: "buzz")
+    let started = engine.run()
+    precondition(started, "The Flutter engine failed to start.")
+    flutterEngine = engine
+    configure(engine)
+    return engine
+  }
+
+  /// Stops the engine when its scene disconnects. Dart work still running
+  /// ends with it. A pending age check and quick send calls fail now, held
+  /// notification replies end at their deadline, and updates for Dart wait
+  /// for the next engine.
+  func discardEngine() {
+    guard let engine = flutterEngine else { return }
+    cancelAgeSignalRequest()
+    apnsRegistrationBuffer.detach()
+    QuickSendBridge.shared.detach()
+    HomeScreenShortcuts.shared.detach()
+    if let observer = communityKeyboardObserver {
+      NotificationCenter.default.removeObserver(observer)
     }
-    engineBridge.pluginRegistry.registrar(forPlugin: "BuzzToastLayer")?.register(
+    communityKeyboardObserver = nil
+    detachCoordinators()
+    nativeProfileSetupCoordinator = nil
+    nativeCommunityEntryCoordinator = nil
+    conversationMenu = nil
+    identityFilePlugin = nil
+    photoLibrarySaver = nil
+    shareSuggestions = nil
+    browserAuthBridge = nil
+    deviceTranscriptionPlugin = nil
+    huddleMediaPlugin = nil
+    dataSaverPlugin = nil
+    communityKeyboardChannel = nil
+    hostedHpkeChannel = nil
+    mediaUploadChannel = nil
+    pushChannel = nil
+    appGroupChannel = nil
+    diagnosticsChannel = nil
+    privateStorageChannel = nil
+    hapticsChannel = nil
+    qrScannerChannel = nil
+    ageSignalChannel = nil
+    concentricSheetSurfaceChannel = nil
+    flutterEngine = nil
+    engine.destroyContext()
+  }
+
+  /// The scene's root view controller, showing the app's engine, which starts
+  /// first if the last scene's engine stopped. Call it once for each scene
+  /// that connects; nothing else may create a view controller for this
+  /// engine, or a second engine would run the app again.
+  func makeFlutterViewController() -> BuzzFlutterViewController {
+    let engine = ensureEngine()
+    let controller = BuzzFlutterViewController(engine: engine, nibName: nil, bundle: nil)
+    // A controller made with an engine shows black until the first frame;
+    // the launch screen covers that gap, as the storyboard's controller did.
+    _ = controller.loadDefaultSplashScreenView()
+    attachCoordinators(to: controller, messenger: engine.binaryMessenger)
+    return controller
+  }
+
+  /// Everything that needs no view controller, so it works with none, as in a
+  /// launch without a scene. What presents UI on the view controller is in
+  /// `attachCoordinators(to:messenger:)`.
+  private func configure(_ engine: FlutterEngine) {
+    GeneratedPluginRegistrant.register(with: engine)
+    if let registrar = engine.registrar(forPlugin: "BuzzAvatarVideo") {
+      let caches = appGroupIdentifier.flatMap {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
+      }?.appendingPathComponent("Library/Caches", isDirectory: true)
+      registrar.register(
+        AvatarVideoFactory(messenger: registrar.messenger(), cachesDirectory: caches),
+        withId: "buzz/avatar-video")
+    }
+    engine.registrar(forPlugin: "BuzzToastLayer")?.register(
       ToastLayerFactory(), withId: "buzz/toast_layer")
-    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "ActiveDaysWheel") {
+    if let registrar = engine.registrar(forPlugin: "BuzzSwitch") {
+      registrar.register(BuzzSwitchFactory(messenger: registrar.messenger()), withId: "buzz/switch")
+    }
+    if let registrar = engine.registrar(forPlugin: "ActiveDaysWheel") {
       registrar.register(ActiveDaysWheelFactory(messenger: registrar.messenger()), withId: "buzz/active_days_wheel")
     }
-    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "BuzzIosMediaCarousel") {
+    if let registrar = engine.registrar(forPlugin: "BuzzIosMediaCarousel") {
       registrar.register(IosMediaCarouselFactory(messenger: registrar.messenger()), withId: "buzz/ios_media_carousel")
     }
 
-    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "ConversationMenuRow") {
+    if let registrar = engine.registrar(forPlugin: "ConversationMenuRow") {
       conversationMenu = ConversationMenu(messenger: registrar.messenger()) { registrar.viewController }
     }
-    let messenger = engineBridge.applicationRegistrar.messenger()
+    let messenger = engine.binaryMessenger
     let keyboardChannel = FlutterMethodChannel(
       name: "buzz/community_keyboard", binaryMessenger: messenger)
     communityKeyboardChannel = keyboardChannel
@@ -124,14 +213,7 @@ import os.log
     browserAuthBridge = BuzzBrowserAuthBridge(messenger: messenger)
     hostedHpkeChannel = FlutterMethodChannel(name: "buzz/hosted_hpke", binaryMessenger: messenger)
     hostedHpkeChannel?.setMethodCallHandler { call, result in
-      if call.method == "isSupported" {
-        if #available(iOS 17.0, *) { result(true) } else { result(false) }
-        return
-      }
       guard call.method == "seal" else { result(FlutterMethodNotImplemented); return }
-      guard #available(iOS 17.0, *) else {
-        result(FlutterError(code: "unsupported", message: "Backup requires iOS 17 or later", details: nil)); return
-      }
       guard let args = call.arguments as? [String: Any],
         let recipient = args["recipient"] as? FlutterStandardTypedData,
         let plaintext = args["plaintext"] as? FlutterStandardTypedData,
@@ -147,8 +229,12 @@ import os.log
     }
     deviceTranscriptionPlugin = DeviceTranscriptionPlugin(messenger: messenger)
     huddleMediaPlugin = HuddleMediaPlugin(messenger: messenger)
-    if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "BuzzIosNavigationBar") {
-      registrar.register(IosNavigationBarFactory(messenger: messenger, parent: registrar.viewController), withId: "buzz/ios_navigation_bar")
+    dataSaverPlugin = DataSaverPlugin(messenger: messenger)
+    if let registrar = engine.registrar(forPlugin: "BuzzIosNavigationBar") {
+      registrar.register(ProfileGlobeFactory(messenger: messenger), withId: "buzz/profile_globe")
+      registrar.register(ProfileFrameFactory(messenger: messenger), withId: "buzz/profile_frame")
+      registrar.register(ProfileVibrantLabelFactory(), withId: "buzz/profile_vibrant_label")
+      registrar.register(IosNavigationBarFactory(messenger: messenger, parentProvider: { registrar.viewController }), withId: "buzz/ios_navigation_bar")
     }
     mediaUploadChannel = FlutterMethodChannel(
       name: "buzz/media_upload",
@@ -185,6 +271,12 @@ import os.log
       case "pendingSharesDirectory":
         // Where the share extension leaves items for the app to pick up.
         result(container?.appendingPathComponent("PendingShares", isDirectory: true).path)
+      case "pushWakeOutcomesDirectory":
+        // Where the notification extension leaves each push's outcome to be counted.
+        result(
+          container?.appendingPathComponent(
+            BuzzPushWakeOutcomeStore.directoryName, isDirectory: true
+          ).path)
       default:
         result(FlutterMethodNotImplemented)
       }
@@ -247,27 +339,11 @@ import os.log
     qrScannerChannel?.setMethodCallHandler { call, result in
       Self.handleQrScannerMethodCall(call, result: result)
     }
-    inlinePhotoPickerSupportChannel = FlutterMethodChannel(
-      name: "buzz/inline_photo_picker",
-      binaryMessenger: messenger
-    )
-    inlinePhotoPickerSupportChannel?.setMethodCallHandler { call, result in
-      guard call.method == "isSupported" else {
-        result(FlutterMethodNotImplemented)
-        return
-      }
-      if #available(iOS 17.0, *) {
-        result(true)
-      } else {
-        result(false)
-      }
-    }
-
     ageSignalChannel = FlutterMethodChannel(
       name: "buzz/age_signal",
       binaryMessenger: messenger
     )
-    let ageSignalRegistrar = engineBridge.pluginRegistry.registrar(
+    let ageSignalRegistrar = engine.registrar(
       forPlugin: "BuzzAgeSignal"
     )
     ageSignalChannel?.setMethodCallHandler { [weak self] call, result in
@@ -278,19 +354,19 @@ import os.log
       )
     }
 
-    if let inlinePhotoPickerRegistrar = engineBridge.pluginRegistry.registrar(
+    if let inlinePhotoPickerRegistrar = engine.registrar(
       forPlugin: "BuzzInlinePhotoPicker"
     ) {
       inlinePhotoPickerRegistrar.register(
         InlinePhotoPickerFactory(
           messenger: messenger,
-          parentViewController: inlinePhotoPickerRegistrar.viewController
+          parentViewController: { inlinePhotoPickerRegistrar.viewController }
         ),
         withId: "buzz/inline_photo_picker"
       )
     }
 
-    if let concentricSheetRegistrar = engineBridge.pluginRegistry.registrar(
+    if let concentricSheetRegistrar = engine.registrar(
       forPlugin: "BuzzConcentricSheetSurface"
     ) {
       concentricSheetRegistrar.register(
@@ -314,7 +390,7 @@ import os.log
       }
     }
 
-    if let jumpToLatestGlassRegistrar = engineBridge.pluginRegistry.registrar(
+    if let jumpToLatestGlassRegistrar = engine.registrar(
       forPlugin: "BuzzJumpToLatestGlassButton"
     ) {
       jumpToLatestGlassRegistrar.register(
@@ -323,7 +399,7 @@ import os.log
       )
     }
 
-    if let navigationGlassRegistrar = engineBridge.pluginRegistry.registrar(
+    if let navigationGlassRegistrar = engine.registrar(
       forPlugin: "BuzzNavigationGlassButton"
     ) {
       navigationGlassRegistrar.register(
@@ -332,20 +408,16 @@ import os.log
       )
     }
 
-    engineBridge.pluginRegistry.registrar(forPlugin: "BuzzHomeTabs")?.register(
+    engine.registrar(forPlugin: "BuzzNavigationGlassGroup")?.register(
+      NavigationGlassGroupFactory(messenger: messenger),
+      withId: "buzz/navigation_glass_group"
+    )
+
+    engine.registrar(forPlugin: "BuzzHomeTabs")?.register(
       NativeHomeTabsFactory(messenger: messenger), withId: "buzz/home_tabs"
     )
 
-    if let segmentedControlRegistrar = engineBridge.pluginRegistry.registrar(
-      forPlugin: "BuzzNativeSegmentedControl"
-    ) {
-      segmentedControlRegistrar.register(
-        NativeSegmentedControlFactory(messenger: messenger),
-        withId: "buzz/native_segmented_control"
-      )
-    }
-
-    if let toolStripRegistrar = engineBridge.pluginRegistry.registrar(
+    if let toolStripRegistrar = engine.registrar(
       forPlugin: "BuzzComposerToolStripGlass"
     ) {
       toolStripRegistrar.register(
@@ -354,7 +426,7 @@ import os.log
       )
     }
 
-    if let stickyDateGlassRegistrar = engineBridge.pluginRegistry.registrar(
+    if let stickyDateGlassRegistrar = engine.registrar(
       forPlugin: "BuzzStickyDateGlassHeader"
     ) {
       stickyDateGlassRegistrar.register(
@@ -363,7 +435,7 @@ import os.log
       )
     }
 
-    if let themePaginationGlassRegistrar = engineBridge.pluginRegistry.registrar(
+    if let themePaginationGlassRegistrar = engine.registrar(
       forPlugin: "BuzzThemePaginationGlassControl"
     ) {
       themePaginationGlassRegistrar.register(
@@ -371,64 +443,18 @@ import os.log
         withId: "buzz/theme_pagination_glass"
       )
     }
-    nativeMessagePresentationCoordinator = NativeMessagePresentationCoordinator(
-      messenger: messenger,
-      parentViewController: engineBridge.pluginRegistry.registrar(
-        forPlugin: "BuzzNativeMessagePresentation"
-      )?.viewController
-    )
-
-    nativePhotoZoomCoordinator = NativePhotoZoomCoordinator(
-      messenger: messenger,
-      parentViewController: engineBridge.pluginRegistry.registrar(
-        forPlugin: "BuzzNativePhotoZoom"
-      )?.viewController
-    )
-
-    let nativeAttachmentRegistrar = engineBridge.pluginRegistry.registrar(
-      forPlugin: "BuzzNativeAttachmentPopover"
-    )
-    nativeAttachmentPopoverCoordinator = NativeAttachmentPopoverCoordinator(
-      messenger: messenger,
-      parentViewController: nativeAttachmentRegistrar?.viewController
-    )
-
-    let nativeEmojiPickerRegistrar = engineBridge.pluginRegistry.registrar(
-      forPlugin: "BuzzNativeEmojiPicker"
-    )
-    nativeEmojiPickerCoordinator = NativeEmojiPickerCoordinator(
-      messenger: messenger,
-      parentViewController: nativeEmojiPickerRegistrar?.viewController
-    )
-
-    engineBridge.pluginRegistry.registrar(forPlugin: "BuzzNativePresenceMenu")?.register(
+    profileSheets = ProfileSheetPresenter(messenger: messenger)
+    profileSheets?.interruptOverlays = { [weak self] host in
+      var child = host.presentedViewController
+      while let controller = child {
+        self?.nativeEmojiPickerCoordinator?.interrupt(controller)
+        self?.nativeConfirmationDialogCoordinator?.interrupt(controller)
+        self?.nativeProfileTextEditorCoordinator?.interrupt(controller)
+        child = controller.presentedViewController
+      }
+    }
+    engine.registrar(forPlugin: "BuzzNativePresenceMenu")?.register(
       NativePresenceMenuFactory(messenger: messenger), withId: "buzz/presence_menu"
-    )
-
-    nativeCreateChannelSheetCoordinator = NativeCreateChannelSheetCoordinator(
-      messenger: messenger,
-      parentViewController: engineBridge.pluginRegistry.registrar(
-        forPlugin: "BuzzNativeCreateChannelSheet"
-      )?.viewController
-    )
-
-    nativeChannelActionsSheetCoordinator = NativeChannelActionsSheetCoordinator(
-      messenger: messenger,
-      parentViewController: engineBridge.pluginRegistry.registrar(forPlugin: "BuzzNativeChannelActionsSheet")?.viewController
-    )
-
-    nativeAddMembersSheetCoordinator = NativeAddMembersSheetCoordinator(
-      messenger: messenger,
-      parentViewController: engineBridge.pluginRegistry.registrar(
-        forPlugin: "BuzzNativeAddMembersSheet"
-      )?.viewController
-    )
-
-    nativeConfirmationDialogCoordinator = NativeConfirmationDialogCoordinator(
-      messenger: messenger,
-      parentViewController: engineBridge.pluginRegistry.registrar(
-        forPlugin: "BuzzNativeConfirmationDialog"
-      )?.viewController
     )
 
     nativeProfileSetupCoordinator = NativeProfileSetupCoordinator(messenger: messenger) { [weak self] engine in
@@ -436,14 +462,46 @@ import os.log
       channel.setMethodCallHandler { [weak self] call, result in self?.handleMediaUploadMethodCall(call, result: result) }
     }
     nativeCommunityEntryCoordinator = NativeCommunityEntryCoordinator(messenger: messenger)
+  }
 
-    let nativeProfileTextEditorRegistrar = engineBridge.pluginRegistry.registrar(
-      forPlugin: "BuzzNativeProfileTextEditor"
-    )
+  /// The coordinators that present on the scene's view controller. Each
+  /// scene's engine gets its own.
+  private func attachCoordinators(
+    to controller: FlutterViewController, messenger: FlutterBinaryMessenger
+  ) {
+    nativeMessagePresentationCoordinator = NativeMessagePresentationCoordinator(
+      messenger: messenger, parentViewController: controller)
+    nativePhotoZoomCoordinator = NativePhotoZoomCoordinator(
+      messenger: messenger, parentViewController: controller)
+    nativeAttachmentPopoverCoordinator = NativeAttachmentPopoverCoordinator(
+      messenger: messenger, parentViewController: controller)
+    nativeEmojiPickerCoordinator = NativeEmojiPickerCoordinator(
+      messenger: messenger, parentViewController: controller)
+    nativeCreateChannelSheetCoordinator = NativeCreateChannelSheetCoordinator(
+      messenger: messenger, parentViewController: controller)
+    activityFiltersChannel = NativeActivityFilters.register(messenger: messenger, parent: controller)
+    nativeChannelActionsSheetCoordinator = NativeChannelActionsSheetCoordinator(
+      messenger: messenger, parentViewController: controller)
+    nativeAddMembersSheetCoordinator = NativeAddMembersSheetCoordinator(
+      messenger: messenger, parentViewController: controller)
+    nativeConfirmationDialogCoordinator = NativeConfirmationDialogCoordinator(
+      messenger: messenger, parentViewController: controller)
     nativeProfileTextEditorCoordinator = NativeProfileTextEditorCoordinator(
-      messenger: messenger,
-      parentViewController: nativeProfileTextEditorRegistrar?.viewController
-    )
+      messenger: messenger, parentViewController: controller)
+  }
+
+  private func detachCoordinators() {
+    nativeMessagePresentationCoordinator = nil
+    nativePhotoZoomCoordinator = nil
+    nativeAttachmentPopoverCoordinator = nil
+    nativeEmojiPickerCoordinator = nil
+    nativeCreateChannelSheetCoordinator = nil
+    activityFiltersChannel?.setMethodCallHandler(nil)
+    activityFiltersChannel = nil
+    nativeChannelActionsSheetCoordinator = nil
+    nativeAddMembersSheetCoordinator = nil
+    nativeConfirmationDialogCoordinator = nil
+    nativeProfileTextEditorCoordinator = nil
   }
 
   func handleAgeSignalMethodCall(
@@ -601,8 +659,7 @@ import os.log
     case "previewRotationQuarterTurns":
       // The plugin reads connectedScenes.first, which can be the inactive
       // cover scene on Duo. Resolve the angle against the visible preview host.
-      if #available(iOS 17.0, *),
-         let scene = UIApplication.shared.connectedScenes
+      if let scene = UIApplication.shared.connectedScenes
            .compactMap({ $0 as? UIWindowScene })
            .first(where: { $0.activationState == .foregroundActive }),
          let window = scene.windows.first(where: { $0.isKeyWindow }),
@@ -656,7 +713,7 @@ import os.log
       let controller = UIApplication.shared.connectedScenes
         .compactMap { $0 as? UIWindowScene }
         .flatMap(\.windows)
-        .compactMap { $0.rootViewController as? BuzzFlutterViewController }
+        .compactMap { ($0.rootViewController as? BuzzRootController)?.surface }
         .first
       controller?.setScannerStatusBarHidden(hidden)
       result(nil)
@@ -707,9 +764,12 @@ import os.log
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
-    if notificationReplyBridge.handle(response, center: center, completion: completionHandler) {
+    if notificationReplyBridge.handle(
+      response, center: center, startEngine: { self.ensureEngine() }, completion: completionHandler
+    ) {
       return
     }
+    ensureEngine()
     BuzzPushNotificationResponseCoordinator.handle(
       actionIdentifier: response.actionIdentifier,
       userInfo: response.notification.request.content.userInfo,
@@ -932,38 +992,29 @@ import os.log
         return
       }
 
-      guard let image = UIImage(data: typedData.data) else {
-        result(
-          FlutterError(
+      imageConversionQueue.run({ () -> Any? in
+        guard let image = UIImage(data: typedData.data) else {
+          return FlutterError(
             code: "sanitize_failed",
             message: "Unable to decode picked image.",
             details: nil
           )
-        )
-        return
-      }
-
-      do {
-        guard let sanitizedData = try MediaSanitizer.sanitizeImage(image, mimeType: mimeType) else {
-          result(
-            FlutterError(
-              code: "sanitize_failed",
-              message: "Unable to sanitize picked image.",
-              details: mimeType
-            )
-          )
-          return
         }
-        result(FlutterStandardTypedData(bytes: sanitizedData))
-      } catch {
-        result(
-          FlutterError(
-            code: "sanitize_failed",
-            message: "Unable to sanitize picked image.",
-            details: mimeType
-          )
+        let sanitizeFailure = FlutterError(
+          code: "sanitize_failed",
+          message: "Unable to sanitize picked image.",
+          details: mimeType
         )
-      }
+        do {
+          guard let sanitizedData = try MediaSanitizer.sanitizeImage(image, mimeType: mimeType)
+          else {
+            return sanitizeFailure
+          }
+          return FlutterStandardTypedData(bytes: sanitizedData)
+        } catch {
+          return sanitizeFailure
+        }
+      }, completion: result)
     case "transcodeImageToJpeg":
       guard let typedData = call.arguments as? FlutterStandardTypedData else {
         result(
@@ -976,38 +1027,24 @@ import os.log
         return
       }
 
-      guard let image = UIImage(data: typedData.data) else {
-        result(
-          FlutterError(
-            code: "transcode_failed",
-            message: "Unable to convert picked image to JPEG.",
-            details: nil
-          )
+      imageConversionQueue.run({ () -> Any? in
+        let transcodeFailure = FlutterError(
+          code: "transcode_failed",
+          message: "Unable to convert picked image to JPEG.",
+          details: nil
         )
-        return
-      }
-
-      do {
-        guard let jpegData = try MediaSanitizer.encodeJpeg(image) else {
-          result(
-            FlutterError(
-              code: "transcode_failed",
-              message: "Unable to convert picked image to JPEG.",
-              details: nil
-            )
-          )
-          return
+        guard let image = UIImage(data: typedData.data) else {
+          return transcodeFailure
         }
-        result(FlutterStandardTypedData(bytes: jpegData))
-      } catch {
-        result(
-          FlutterError(
-            code: "transcode_failed",
-            message: "Unable to convert picked image to JPEG.",
-            details: nil
-          )
-        )
-      }
+        do {
+          guard let jpegData = try MediaSanitizer.encodeJpeg(image) else {
+            return transcodeFailure
+          }
+          return FlutterStandardTypedData(bytes: jpegData)
+        } catch {
+          return transcodeFailure
+        }
+      }, completion: result)
     case "transcodeVideoToMp4":
       guard let sourcePath = call.arguments as? String else {
         result(
@@ -1288,6 +1325,276 @@ import os.log
           )
         }
       }
+    }
+  }
+}
+
+private final class ProfileGlobeFactory: NSObject, FlutterPlatformViewFactory {
+  let messenger: FlutterBinaryMessenger
+  init(messenger: FlutterBinaryMessenger) { self.messenger = messenger }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(withFrame frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?) -> FlutterPlatformView {
+    ProfileGlobe(channel: FlutterMethodChannel(name: "buzz/profile_globe/\(viewId)", binaryMessenger: messenger), frame: frame, parameters: args as? [String: Any] ?? [:])
+  }
+}
+
+private final class ProfileGlobe: NSObject, FlutterPlatformView {
+  private let map: ProfileCityMap
+  private final class Viewport: UIView {
+    var officeMap: ProfileCityMap?
+    var cornerBlur: UIVisualEffectView?
+    var innerStroke: UIVisualEffectView?
+    private var maskSize = CGSize.zero
+    override func layoutSubviews() {
+      super.layoutSubviews()
+      if let map = officeMap, let window, !bounds.isEmpty {
+        // Crop a sheet-height map around the office. Translating the view
+        // preserves the city-facing camera used when the card opens.
+        let center = CGPoint(x: bounds.width * 0.68, y: bounds.midY + 26)
+        let height = max(window.bounds.height - window.safeAreaInsets.top - 10,
+                         2 * center.y)
+        let width = max(window.bounds.width, 2 * center.x)
+        // Match the detail sheet’s apparent globe scale in this wider crop.
+        let mapSize = CGSize(width: width * 1.28, height: height * 1.28)
+        map.frame = CGRect(x: center.x - mapSize.width / 2, y: center.y - mapSize.height / 2,
+                           width: mapSize.width, height: mapSize.height)
+      }
+      guard let blur = cornerBlur, !bounds.isEmpty, maskSize != bounds.size else { return }
+      maskSize = bounds.size
+      blur.frame = bounds
+      let image = UIGraphicsImageRenderer(size: bounds.size).image { renderer in
+        let context = renderer.cgContext
+        context.scaleBy(x: bounds.width, y: bounds.height)
+        let center = CGPoint(x: 0, y: 1)
+        let colors = [UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
+        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                     colors: colors as CFArray, locations: [0, 0.32, 1]) {
+          context.drawRadialGradient(gradient, startCenter: center, startRadius: 0,
+                                     endCenter: center, endRadius: 0.9, options: [])
+        }
+      }
+      // UIVisualEffectView propagates a UIView mask to its backdrop filters.
+      blur.mask = UIImageView(image: image)
+      if let innerStroke {
+        innerStroke.frame = bounds
+        let mask = UIView(frame: bounds)
+        mask.layer.cornerCurve = .continuous
+        mask.layer.cornerRadius = 22
+        mask.layer.borderWidth = 1
+        mask.layer.borderColor = UIColor.white.withAlphaComponent(0.07).cgColor
+        innerStroke.mask = mask
+      }
+    }
+  }
+  private let viewport = Viewport()
+
+  private let channel: FlutterMethodChannel
+
+  init(channel: FlutterMethodChannel, frame: CGRect, parameters: [String: Any]) {
+    self.channel = channel
+    let city = CLLocationCoordinate2D(latitude: parameters["latitude"] as? Double ?? 0,
+                                      longitude: parameters["longitude"] as? Double ?? 0)
+    let officePreview = parameters["officePreview"] as? Bool == true
+    map = ProfileCityMap(frame: .zero, city: city, officePreview: officePreview)
+    super.init()
+    viewport.overrideUserInterfaceStyle = parameters["dark"] as? Bool == true ? .dark : .light
+    configureImagery(map)
+    map.isScrollEnabled = false
+    map.isZoomEnabled = false
+    map.isPitchEnabled = false
+    map.isRotateEnabled = false
+    map.showsCompass = false
+    map.insetsLayoutMarginsFromSafeArea = false
+    viewport.frame = frame
+    viewport.clipsToBounds = true
+    viewport.addSubview(map)
+    if officePreview {
+      viewport.officeMap = map
+      let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+      blur.frame = viewport.bounds
+      blur.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      blur.isUserInteractionEnabled = false
+      viewport.addSubview(blur)
+      viewport.cornerBlur = blur
+
+      let material = UIBlurEffect(style: .systemUltraThinMaterial)
+      let stroke = UIVisualEffectView(effect: material)
+      stroke.frame = viewport.bounds
+      stroke.isUserInteractionEnabled = false
+      stroke.accessibilityElementsHidden = true
+      let vibrant = UIVisualEffectView(effect: UIVibrancyEffect(blurEffect: material, style: .label))
+      vibrant.frame = stroke.bounds
+      vibrant.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      let ink = UIView(frame: vibrant.bounds)
+      ink.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      ink.backgroundColor = .label
+      vibrant.contentView.addSubview(ink)
+      stroke.contentView.addSubview(vibrant)
+      viewport.addSubview(stroke)
+      viewport.innerStroke = stroke
+    } else {
+      map.translatesAutoresizingMaskIntoConstraints = false
+      NSLayoutConstraint.activate([
+        map.widthAnchor.constraint(equalTo: viewport.widthAnchor),
+        map.heightAnchor.constraint(equalTo: viewport.widthAnchor, multiplier: 0.9),
+        map.centerXAnchor.constraint(equalTo: viewport.centerXAnchor),
+        map.centerYAnchor.constraint(equalTo: viewport.centerYAnchor),
+      ])
+    }
+    viewport.backgroundColor = .black
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "open" else { result(FlutterMethodNotImplemented); return }
+      let data = (call.arguments as? FlutterStandardTypedData)?.data
+      self?.openMap(pin: data.flatMap { UIImage(data: $0, scale: UIScreen.main.scale) })
+      result(nil)
+    }
+  }
+
+  deinit { channel.setMethodCallHandler(nil) }
+
+  private func configureImagery(_ map: MKMapView) {
+    if #available(iOS 16.0, *) {
+      map.preferredConfiguration = MKImageryMapConfiguration(elevationStyle: .realistic)
+    } else {
+      map.mapType = .satelliteFlyover
+    }
+  }
+
+  private func openMap(pin: UIImage?) {
+    var responder: UIResponder? = viewport
+    while responder != nil && !(responder is UIViewController) { responder = responder?.next }
+    guard var presenter = responder as? UIViewController else { return }
+    while let presented = presenter.presentedViewController { presenter = presented }
+    let detail = ProfileMapDetail(pin: pin, city: map.city)
+    let interactiveMap = MKMapView()
+    configureImagery(interactiveMap)
+    let distance = ProfileCityMap.globeDistance
+    interactiveMap.isScrollEnabled = true
+    interactiveMap.isZoomEnabled = false
+    interactiveMap.isPitchEnabled = false
+    interactiveMap.isRotateEnabled = false
+    interactiveMap.setCameraZoomRange(MKMapView.CameraZoomRange(
+      minCenterCoordinateDistance: distance, maxCenterCoordinateDistance: distance), animated: false)
+    interactiveMap.delegate = detail
+    detail.view = interactiveMap
+    detail.title = "Location"
+    let sheet = UINavigationController(rootViewController: detail)
+    sheet.modalPresentationStyle = .pageSheet
+    // Satellite space behind the navigation bar is dark in both app themes.
+    sheet.navigationBar.overrideUserInterfaceStyle = .dark
+    let bar = UINavigationBarAppearance()
+    bar.configureWithTransparentBackground()
+    bar.titleTextAttributes = [.foregroundColor: UIColor.white,
+                               .strokeColor: UIColor.black, .strokeWidth: -2]
+    sheet.navigationBar.standardAppearance = bar
+    sheet.navigationBar.scrollEdgeAppearance = bar
+    sheet.navigationBar.tintColor = .white
+    detail.navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .done, primaryAction:
+      UIAction { [weak sheet] _ in sheet?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) })
+    presenter.present(sheet, animated: !UIAccessibility.isReduceMotionEnabled)
+  }
+
+  func view() -> UIView { viewport }
+}
+
+private final class ProfileMapDetail: UIViewController, MKMapViewDelegate {
+  private let pin: UIImage?
+  private var openingPin: UIImageView?
+  private let marker = MKPointAnnotation()
+
+  init(pin: UIImage?, city: CLLocationCoordinate2D) {
+    self.pin = pin
+    marker.coordinate = city
+    marker.title = "Profile location"
+    super.init(nibName: nil, bundle: nil)
+  }
+  required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+
+  override func viewWillAppear(_ animated: Bool) {
+    super.viewWillAppear(animated)
+    guard let map = view as? MKMapView else { return }
+    map.setCamera(MKMapCamera(lookingAtCenter: marker.coordinate,
+      fromDistance: ProfileCityMap.globeDistance, pitch: 0, heading: 0), animated: false)
+
+    // The opening camera centres the city. Carry its pin with the sheet until
+    // MapKit installs the geographic annotation after presentation.
+    guard let pin, openingPin == nil, map.view(for: marker) == nil else { return }
+    let imageView = UIImageView(image: pin)
+    imageView.translatesAutoresizingMaskIntoConstraints = false
+    map.addSubview(imageView)
+    NSLayoutConstraint.activate([
+      imageView.centerXAnchor.constraint(equalTo: map.centerXAnchor),
+      imageView.bottomAnchor.constraint(equalTo: map.centerYAnchor),
+    ])
+    openingPin = imageView
+  }
+
+  func mapView(_ mapView: MKMapView, didAdd views: [MKAnnotationView]) {
+    guard views.contains(where: { $0.annotation === marker }) else { return }
+    openingPin?.removeFromSuperview()
+    openingPin = nil
+  }
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    guard let map = view as? MKMapView,
+          !map.annotations.contains(where: { $0 === marker }) else { return }
+    map.addAnnotation(marker)
+  }
+
+  func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+    guard annotation is MKPointAnnotation, let pin else { return nil }
+    let view = MKAnnotationView(annotation: annotation, reuseIdentifier: nil)
+    view.image = pin
+    view.centerOffset = CGPoint(x: 0, y: -pin.size.height / 2)
+    view.displayPriority = .required
+    return view
+  }
+}
+
+private final class ProfileCityMap: MKMapView {
+  let city: CLLocationCoordinate2D
+  static let globeDistance: CLLocationDistance = 18_536_380
+  let officePreview: Bool
+  private var framedSize = CGSize.zero
+  init(frame: CGRect, city: CLLocationCoordinate2D, officePreview: Bool) {
+    self.officePreview = officePreview
+    self.city = city
+    super.init(frame: frame)
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    guard !bounds.isEmpty, bounds.size != framedSize else { return }
+    framedSize = bounds.size
+    // Keep the native Maps attribution inside the visible wide slice.
+    let inset = officePreview ? 0 : max(0, (bounds.height - bounds.width * 60 / 160) / 2)
+    layoutMargins = UIEdgeInsets(top: inset, left: 0, bottom: inset, right: 0)
+    frameCity()
+  }
+
+  private func frameCity() {
+    let camera = MKMapCamera(lookingAtCenter: city, fromDistance: Self.globeDistance, pitch: 0, heading: 0)
+    setCamera(camera, animated: false)
+    if officePreview { return }
+    // Anchor the 52-point marker tip half a marker below the visual center.
+    // Adjust geographic center so MapKit can use the whole viewport for lighting.
+    let targetY = bounds.midY + 26
+    for _ in 0..<5 {
+      let point = convert(city, toPointTo: self)
+      let dx = point.x - bounds.midX
+      let delta = point.y - targetY
+      guard abs(delta) > 0.2 || abs(dx) > 0.2 else { break }
+      let center = convert(CGPoint(x: bounds.midX + dx, y: bounds.midY + delta), toCoordinateFrom: self)
+      guard CLLocationCoordinate2DIsValid(center) else { break }
+      camera.centerCoordinate = center
+      setCamera(camera, animated: false)
     }
   }
 }
