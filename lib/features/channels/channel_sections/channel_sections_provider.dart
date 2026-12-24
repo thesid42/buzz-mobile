@@ -46,7 +46,7 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
     final relayConfig = ref.watch(relayConfigProvider);
     final sessionState = ref.watch(relaySessionProvider);
     // Rebuild when the active community changes (pubkey may differ).
-    ref.watch(activeCommunityProvider);
+    ref.watch(activeCommunityProvider.select((value) => value.value?.id));
 
     final nsec = relayConfig.nsec?.trim();
     if (nsec == null || nsec.isEmpty) {
@@ -134,6 +134,12 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
 
   void assignChannel(String channelId, String sectionId) =>
       _edit((m) => m.assignChannel(channelId, sectionId));
+
+  Future<void> createSharedWorkspace(String id, String name) async {
+    final manager = _manager;
+    if (manager == null) throw StateError('Workspaces are unavailable.');
+    await manager.createSharedWorkspace(id, name);
+  }
 
   Future<void> rememberFiling(String id, String target) async {
     final manager = _manager;

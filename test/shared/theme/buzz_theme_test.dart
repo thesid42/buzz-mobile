@@ -12,6 +12,18 @@ const _buzzGradient = LinearGradient(
 );
 
 void main() {
+  testWidgets('Android navigation controls use a three percent stroke', (
+    tester,
+  ) async {
+    for (final theme in [AppTheme.light(), AppTheme.dark()]) {
+      await tester.pumpWidget(
+        MaterialApp(theme: theme, home: const Scaffold()),
+      );
+      final context = tester.element(find.byType(Scaffold));
+      expect(context.navigationControlStroke.color.a, closeTo(.03, .0001));
+    }
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
   group('Buzz theme catalog entries', () {
     test('both halves are in the catalog', () {
       expect(findTheme(buzzThemeName), isNotNull);
@@ -135,7 +147,7 @@ void main() {
       expect(navigationPrimaryForeground(context), primaryForeground);
       expect(navigationSecondaryForeground(context), secondaryForeground);
       expect(navigationSectionForeground(context), secondaryForeground);
-      expect(navigationSearchSurface(context), const Color(0xFFF5F5F6));
+      expect(navigationSearchSurface(context), BuzzTokens.light.surfaceApp);
       expect(
         navigationDivider(context, 0.15),
         primaryForeground.withValues(alpha: 0.15),

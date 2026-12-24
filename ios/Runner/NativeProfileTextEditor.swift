@@ -121,7 +121,7 @@ final class NativeProfileTextEditorCoordinator: NSObject,
     if UIDevice.current.userInterfaceIdiom == .pad {
       navigation.modalPresentationStyle = .formSheet
     }
-    configureDuoPlacement(navigation, presenter: presenter)
+    NativeSheetRail.configurePlacement(navigation, presenter: presenter)
     pendingResult = result
     presentedController = navigation
     presenter.present(navigation, animated: true) { [weak self] in
@@ -217,7 +217,7 @@ final class NativeProfileTextEditorCoordinator: NSObject,
       navigationController.sheetPresentationController?.detents = [.large()]
     }
 
-    configureDuoPlacement(navigationController, presenter: presenter)
+    NativeSheetRail.configurePlacement(navigationController, presenter: presenter)
     pendingResult = result
     presentedController = navigationController
     presenter.present(navigationController, animated: true) { [weak self] in
@@ -226,14 +226,10 @@ final class NativeProfileTextEditorCoordinator: NSObject,
   }
 
   @MainActor
-  private func configureDuoPlacement(_ navigation: UINavigationController, presenter: UIViewController) {
-    #if canImport(UIKit, _version: 9127.0.85)
-    guard #available(iOS 27.1, *) else { return }
-    let insets = presenter.view.safeAreaInsets
-    guard insets.top == 0, insets.left > 0 || insets.right > 0 else { return }
-    navigation.sheetPresentationController?.preferredPlacement =
-      presenter.view.effectiveUserInterfaceLayoutDirection == .rightToLeft ? .leading : .trailing
-    #endif
+  func interrupt(_ controller: UIViewController) {
+    guard controller === presentedController else { return }
+    let editor = (controller as? UINavigationController)?.viewControllers.first as? NativeStatusEditorViewController
+    resolve(value: editor?.interruptedDraft)
   }
 
   @MainActor
@@ -345,8 +341,20 @@ final class NativeProfileTextEditorViewController:
     }, for: .touchUpInside)
   }
 
+  private var canRemoveSectionEmoji: Bool {
+    originalSectionIcon != nil && !sectionIcon.isEmpty
+  }
+
   private func displaySectionSelection(_ selection: [String: Any]) {
+    let hadIcon = canRemoveSectionEmoji
     sectionIcon = selection["icon"] as? String ?? ""
+    if isViewLoaded && hadIcon != canRemoveSectionEmoji {
+      if canRemoveSectionEmoji {
+        tableView.insertSections(IndexSet(integer: 1), with: .automatic)
+      } else {
+        tableView.deleteSections(IndexSet(integer: 1), with: .automatic)
+      }
+    }
     emojiButton.accessibilityValue = sectionIcon.isEmpty ? nil : sectionIcon
     let custom = sectionIcon.hasPrefix(":") && sectionIcon.hasSuffix(":")
     var image = emojiThumbnail(selection)
@@ -467,12 +475,7 @@ final class NativeProfileTextEditorViewController:
       target: self,
       action: #selector(setTapped)
     )
-    #if canImport(UIKit, _version: 9127.0.85)
-    if #available(iOS 27.1, *) {
-      navigationItem.leftBarButtonItem?.axisBehavior = .verticalPreferred
-      navigationItem.rightBarButtonItem?.axisBehavior = .verticalPreferred
-    }
-    #endif
+    NativeSheetRail.configureActions(navigationItem)
     updateNavigation()
   }
 
@@ -602,6 +605,11 @@ final class NativeProfileTextEditorViewController:
 
   override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
     tableView.deselectRow(at: indexPath, animated: true)
+    if indexPath.section == 1 && canRemoveSectionEmoji {
+      displaySectionSelection(["icon": ""])
+      updateNavigation()
+      return
+    }
     guard isChannelEditor && canEditCanvas else { return }
     if indexPath.section == 2 { editCanvasTapped() }
     if indexPath.section == 3 { removeCanvasTapped() }
@@ -616,7 +624,10 @@ final class NativeProfileTextEditorViewController:
     return false
   }
 
-  override func numberOfSections(in tableView: UITableView) -> Int { isChannelEditor ? (hasCanvas && canEditCanvas ? 4 : 3) : 1 }
+  override func numberOfSections(in tableView: UITableView) -> Int {
+    if isChannelEditor { return hasCanvas && canEditCanvas ? 4 : 3 }
+    return canRemoveSectionEmoji ? 2 : 1
+  }
 
   override func tableView(
     _ tableView: UITableView,
@@ -641,7 +652,14 @@ final class NativeProfileTextEditorViewController:
     cell.layer.cornerRadius = containerCornerRadius
     cell.layer.cornerCurve = .continuous
     cell.clipsToBounds = true
-    if isChannelEditor && indexPath.section >= 2 {
+    if indexPath.section == 1 && canRemoveSectionEmoji {
+      var content = cell.defaultContentConfiguration()
+      content.text = "Remove emoji"
+      content.textProperties.color = .systemRed
+      cell.contentConfiguration = content
+      cell.selectionStyle = .default
+      cell.accessibilityTraits = .button
+    } else if isChannelEditor && indexPath.section >= 2 {
       var content = cell.defaultContentConfiguration()
       content.textProperties.font = .preferredFont(forTextStyle: .body)
       if indexPath.section == 3 {
@@ -692,7 +710,7 @@ final class NativeProfileTextEditorViewController:
   }
 }
 
-private extension UIColor {
+extension UIColor {
   convenience init(argb: UInt32) {
     self.init(
       red: CGFloat((argb >> 16) & 0xff) / 255,

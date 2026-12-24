@@ -8,12 +8,17 @@ import UIKit
 /// view mirrors the Flutter viewport so UIKit performs the large-title layout.
 final class IosNavigationBarFactory: NSObject, FlutterPlatformViewFactory {
   private let messenger: FlutterBinaryMessenger
-  private weak var parent: UIViewController?
+  /// Read when a bar is created: the engine can run before its view controller exists.
+  private let parent: () -> UIViewController?
 
-  init(messenger: FlutterBinaryMessenger, parent: UIViewController?) {
+  init(messenger: FlutterBinaryMessenger, parentProvider: @escaping () -> UIViewController?) {
     self.messenger = messenger
-    self.parent = parent
+    parent = parentProvider
     super.init()
+  }
+
+  convenience init(messenger: FlutterBinaryMessenger, parent: UIViewController?) {
+    self.init(messenger: messenger, parentProvider: { [weak parent] in parent })
   }
 
   func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
@@ -21,14 +26,34 @@ final class IosNavigationBarFactory: NSObject, FlutterPlatformViewFactory {
   }
 
   func create(withFrame frame: CGRect, viewIdentifier viewId: Int64, arguments args: Any?) -> FlutterPlatformView {
-    IosNavigationBarView(frame: frame, id: viewId, args: args, messenger: messenger, parent: parent)
+    if let params = args as? [String: Any], params["materialOnly"] as? Bool == true {
+      let material = NavigationMaterial(effect: UIBlurEffect(style: .systemUltraThinMaterial))
+      material.frame = frame
+      material.isUserInteractionEnabled = false
+      material.overrideUserInterfaceStyle = params["dark"] as? Bool == true ? .dark : .light
+      return material
+    }
+    return IosNavigationBarView(frame: frame, id: viewId, args: args, messenger: messenger, parent: parent())
   }
+}
+
+private final class NavigationMaterial: UIVisualEffectView, FlutterPlatformView {
+  func view() -> UIView { self }
 }
 
 /// A thin bar along the bottom inner edge of the title capsule while the page
 /// reconnects or catches up. Its duration is unknown, so it sweeps in and then
 /// pulses until the refresh ends, then fades. The navigation view owns it so
 /// it survives title rebuilds.
+/// Places the compact title between Flutter's header controls the way the
+/// Flutter header does: centered while it fits, otherwise slid toward the
+/// free side, never past either edge.
+enum CompactTitlePlacement {
+  static func x(width: CGFloat, center: CGFloat, within bounds: ClosedRange<CGFloat>) -> CGFloat {
+    min(max(center - width / 2, bounds.lowerBound), max(bounds.lowerBound, bounds.upperBound - width))
+  }
+}
+
 final class NavigationRefreshBar: UIView {
   private static let pulseKey = "refresh-pulse"
   private let fill = UIView()
@@ -106,6 +131,42 @@ final class NavigationRefreshBar: UIView {
   }
 }
 
+extension UIView {
+  @discardableResult
+  func reportPortraitHeader(to channel: FlutterMethodChannel, previous: inout [CGFloat]?) -> CGRect? {
+    guard let window else { return nil }
+    let row = duoPortraitHeader(in: window)
+    let values: [CGFloat] = [window.bounds.width, window.bounds.height,
+                             row?.minX ?? 0, row?.minY ?? 0, row?.width ?? 0, row?.height ?? 0]
+    if previous != values {
+      previous = values
+      DispatchQueue.main.async { [weak channel] in
+        channel?.invokeMethod("portraitHeaderGeometry", arguments: values)
+      }
+    }
+    return row
+  }
+
+  func reportRailGeometry(to channel: FlutterMethodChannel) {
+    #if canImport(UIKit, _version: 9127.0.85)
+    guard #available(iOS 27.1, *), let window else { return }
+    guard let rail = window.buzzRailGeometry else { return }
+    let division = window.reservedRegions(kind: .division)
+      .first { $0.isActive && $0.frame.height >= window.bounds.height - 1
+        && $0.frame.minX > 0 && $0.frame.maxX < window.bounds.width }
+    let fold: Any = division.map { region -> Any in
+      [region.frame.minX, region.frame.minY, region.frame.width, region.frame.height]
+    } ?? NSNull()
+    let values: [String: Any] = ["bookDivision": fold, "centerX": rail.center,
+                               "topClearance": rail.top as Any? ?? NSNull(),
+                               "windowWidth": window.bounds.width,
+                               "windowHeight": window.bounds.height]
+    DispatchQueue.main.async {
+      channel.invokeMethod("railGeometry", arguments: values)
+    }
+    #endif
+  }
+}
 
 private final class NavigationClipView: UIView {
   var onLayout: (() -> Void)?
@@ -172,7 +233,11 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
   private var titleInsetLeft: CGFloat = 0
   private var titleInsetRight: CGFloat = 0
   private var leadingTitleRowTop: CGFloat?
+  private var leadingTitleRowLift: CGFloat = 0
+  /// The part of [leadingTitleRowLift] Flutter applies at the current offset.
+  private var leadingTitleShift: CGFloat = 0
   private var compactTitleClearance: CGFloat?
+  private var compactTitleLeadingClearance: CGFloat?
   private var leadingTitleTopPadding: CGFloat = 24
   private var alignCollapsedTitleToLeading = false
   private var alwaysFrosted = false
@@ -195,6 +260,7 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
   private var reportedAvatarFrame: CGRect?
   private var flutterSafeTop: CGFloat = 0
   private var reportedPortraitHeader: [CGFloat]?
+  private var coverPortrait = false
   private var inlinePortrait = false
   private var portraitLayout = 0
   private var reportedPortraitSlot: CGRect?
@@ -269,18 +335,7 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
 
   private func layout() {
     // Publish window geometry even when the first route uses a large title.
-    let windowHeader = duoPortraitHeader(in: container.window)
-    if let window = container.window {
-      let values: [CGFloat] = [window.bounds.width, window.bounds.height,
-                    windowHeader?.minX ?? 0, windowHeader?.minY ?? 0,
-                    windowHeader?.width ?? 0, windowHeader?.height ?? 0]
-      if reportedPortraitHeader != values {
-        reportedPortraitHeader = values
-        DispatchQueue.main.async { [weak self] in
-          self?.channel.invokeMethod("portraitHeaderGeometry", arguments: values)
-        }
-      }
-    }
+    let windowHeader = container.reportPortraitHeader(to: channel, previous: &reportedPortraitHeader)
     let portraitHeader = floatingTitle == nil && !backdropOnly ? nil : windowHeader
 
     if standaloneLargeTitle, let scroll = standaloneSurface as? UIScrollView,
@@ -294,7 +349,7 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
       return
     }
     if standaloneControl {
-      reportRailGeometry()
+      container.reportRailGeometry(to: channel)
       if let surface = standaloneSurface {
         let size = surface.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
         surface.frame = CGRect(x: (container.bounds.width - size.width) / 2,
@@ -375,18 +430,29 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
         let rightEdge = container.bounds.width - titleInsetRight - 20 - trailingWidth
         availableWidth = max(0, min(center - leftEdge, rightEdge - center) * 2 - 16)
       }
+      // The compact title between Flutter's controls stays centered while it
+      // fits there, and otherwise slides toward the narrower leading group,
+      // matching the Flutter header, so large text isn't cut short.
+      var titleBounds: ClosedRange<CGFloat>?
       if let clearance = compactTitleClearance, title === compactTitleContainer, !alignCollapsedTitleToLeading {
-        availableWidth = min(availableWidth, max(0, titleWidth - 2 * clearance - 16))
+        let leadingClearance = min(compactTitleLeadingClearance ?? clearance, clearance)
+        availableWidth = min(availableWidth, max(0, titleWidth - leadingClearance - clearance - 16))
+        titleBounds = (titleInsetLeft + leadingClearance + 8)...max(
+          titleInsetLeft + leadingClearance + 8,
+          titleInsetLeft + titleWidth - clearance - 8)
       }
       // A hand-framed stack view's sizeThatFits returns its current bounds,
       // so a zero-width first pass would stick. Measure the label instead.
       let measured: UIView = title === compactTitleContainer ? compactTitle : title
       var size = measured.sizeThatFits(CGSize(width: availableWidth, height: 44))
       size.width = min(size.width, availableWidth)
+      let centeredX = titleBounds.map {
+        CompactTitlePlacement.x(width: size.width, center: center, within: $0)
+      } ?? center - size.width / 2
       title.frame = CGRect(x: alignCollapsedTitleToLeading
                            ? navigation.navigationBar.layoutMargins.left
-                           : center - size.width / 2,
-                           y: leadingTitleRowTop.map { $0 + (44 - size.height) / 2 }
+                           : centeredX,
+                           y: leadingTitleRowTop.map { $0 + (44 - size.height) / 2 - leadingTitleShift }
                              ?? (alignCollapsedTitleToLeading
                                ? flutterSafeTop + leadingTitleTopPadding + (44 - size.height) / 2
                                : (container.bounds.height - size.height) / 2),
@@ -417,14 +483,20 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
       let trailing = headerTrailing ?? content.navigationItem.rightBarButtonItems?.first?.customView
       let leadingFrame = leading.map { $0.convert($0.bounds, to: container) }
       let trailingFrame = trailing.map { $0.convert($0.bounds, to: container) }
-      let inlineLeft = (leadingFrame?.maxX ?? 64) + 16
-      let inlineRight = (trailingFrame?.minX ?? (row?.maxX ?? container.bounds.width) - 64) - 16
+      // On the cover, Back and actions live in the side rail. Use the
+      // inset chat edges in place of the portrait row's control frames.
+      let inlineLeft = (leadingFrame?.maxX ?? (coverPortrait ? titleInsetLeft : 64)) + 16
+      let trailingEdge = coverPortrait ? container.bounds.width - titleInsetRight
+        : (row?.maxX ?? container.bounds.width) - 64
+      let inlineRight = (trailingFrame?.minX ?? trailingEdge) - 16
       let available = inlinePortrait ? max(0, inlineRight - inlineLeft) : max(0, titleWidth - 48)
       let width = min(title.intrinsicContentSize.width, min(available, titleMaxWidth ?? available))
       let inlineCenterY = leadingFrame?.midY ?? trailingFrame?.midY
         ?? row?.midY ?? navigation.navigationBar.frame.midY
+      let titleY = coverPortrait ? container.bounds.midY - 22 :
+        (inlinePortrait ? inlineCenterY - 22 : flutterSafeTop + portraitTopPadding + 56 - floatingTitleLift)
       title.frame = CGRect(x: inlinePortrait ? inlineLeft : center - width / 2,
-                           y: inlinePortrait ? inlineCenterY - 22 : flutterSafeTop + portraitTopPadding + 56 - floatingTitleLift,
+                           y: titleY,
                            width: width, height: 44)
       // This overlay is outside UINavigationBar, which normally lays out the
       // effect content after constraining its title. Apply that pass here too.
@@ -445,49 +517,6 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
       }
     }
     reportAvatarBounds()
-  }
-
-  private func reportRailGeometry() {
-    #if canImport(UIKit, _version: 9127.0.85)
-    guard #available(iOS 27.1, *), let window = container.window else { return }
-    let inset = window.safeAreaInsets
-    let right = inset.right > 0 && inset.left == 0
-    let left = inset.left > 0 && inset.right == 0
-    guard inset.top == 0, right || left else { return }
-    let strip = CGRect(x: right ? window.bounds.width - inset.right : 0,
-                       y: 0, width: right ? inset.right : inset.left,
-                       height: window.bounds.height)
-    // Reserved-region frames include interactive margins. Remove those
-    // before finding the hardware axis; the safe-area strip is asymmetric.
-    let regions = window.reservedRegions(kind: .occlusion)
-      .filter { $0.isActive && $0.frame.intersects(strip) && $0.frame.midY < window.bounds.midY }
-      .sorted { $0.frame.minY < $1.frame.minY }
-    // Some hosts don't expose occlusions. The full safe-area inset includes
-    // content clearance; use UIKit's outer layout margin for the control,
-    // rather than centering it in that asymmetric inset.
-    guard let root = window.rootViewController else { return }
-    // Read the unobstructed edge: the strip-side margin has already been
-    // expanded to the safe area, while Flutter's controller reports a zero
-    // systemMinimumLayoutMargins despite its view's actual UIKit margins.
-    let margins = root.view.layoutMargins
-    let outerMargin = right ? margins.left : margins.right
-    let marginCenter = right ? window.bounds.width - outerMargin - 28 : outerMargin + 28
-    let center = regions.first.map { $0.frame.inset(by: $0.margins).midX } ?? marginCenter
-    guard strip.contains(CGPoint(x: center, y: strip.midY)) else { return }
-    let division = window.reservedRegions(kind: .division)
-      .first { $0.isActive && $0.frame.height >= window.bounds.height - 1
-        && $0.frame.minX > 0 && $0.frame.maxX < window.bounds.width }
-    let fold: Any = division.map { region -> Any in
-      [region.frame.minX, region.frame.minY, region.frame.width, region.frame.height]
-    } ?? NSNull()
-    let values: [String: Any] = ["bookDivision": fold, "centerX": center,
-                               "topClearance": regions.map { $0.frame.maxY }.max() as Any? ?? NSNull(),
-                               "windowWidth": window.bounds.width,
-                               "windowHeight": window.bounds.height]
-    DispatchQueue.main.async { [weak self] in
-      self?.channel.invokeMethod("railGeometry", arguments: values)
-    }
-    #endif
   }
 
   private func reportAvatarBounds() {
@@ -531,13 +560,17 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
     standaloneSurface = nil
     horizontalControls = args["horizontalControls"] as? Bool == true
     portraitLayout = args["portraitLayout"] as? Int ?? 0
+    coverPortrait = args["coverPortrait"] as? Bool == true
     inlinePortrait = args["inlinePortrait"] as? Bool == true
     centerTitleInPane = args["centerTitleInPane"] as? Bool == true
     portraitTopPadding = CGFloat((args["portraitTopPadding"] as? NSNumber)?.doubleValue ?? 0)
     paneTitle?.removeFromSuperview()
     paneTitle = nil
     leadingTitleRowTop = args["leadingTitleRowTop"] as? CGFloat
+    leadingTitleRowLift = CGFloat((args["leadingTitleRowLift"] as? NSNumber)?.doubleValue ?? 0)
+    leadingTitleShift = 0
     compactTitleClearance = args["compactTitleClearance"] as? CGFloat
+    compactTitleLeadingClearance = args["compactTitleLeadingClearance"] as? CGFloat
     leadingTitleTopPadding = (args["leadingTitleTopPadding"] as? NSNumber)?.doubleValue ?? 24
     alignCollapsedTitleToLeading = args["alignCollapsedTitleToLeading"] as? Bool == true
     headerLeading?.removeFromSuperview()
@@ -832,6 +865,10 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
     measuredCategory = category
     var metrics: [String: Any] = ["compactHeight": compact]
     if large { metrics["expandedHeight"] = expandedBarHeight }
+    // Whether UIKit can draw a soft scroll edge at all. Before iOS 26 Flutter
+    // fades content under see-through headers itself. Per-OS, not per-bar:
+    // every bar shares the metrics Flutter receives.
+    if #available(iOS 26.0, *) { metrics["systemScrollEdge"] = true }
     self.metrics = metrics
     // The first measurement may reveal a zero-height Duo control row.
     // Reconcile its reserved title space on the next native layout pass.
@@ -871,7 +908,6 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
     let compactHeight = (metrics?["compactHeight"] as? CGFloat) ?? navigation.navigationBar.frame.height
     let collapseRange = max(1, expandedBarHeight - compactHeight)
     let collapsed = offset >= collapseRange
-    let wasCollapsed = titleIsCollapsed
     titleIsCollapsed = collapsed
     UIView.performWithoutAnimation {
       if navigation.navigationBar.prefersLargeTitles {
@@ -911,19 +947,22 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
       CATransaction.begin()
       CATransaction.setDisableActions(true)
       compactTitleMask.frame = compactTitle.bounds
-      compactTitleMask.opacity = collapsed ? 1 : 0
-      CATransaction.commit()
-      if wasCollapsed != collapsed {
-        compactTitleMask.removeAllAnimations()
-        if collapsed && wasCollapsed != nil && !UIAccessibility.isReduceMotionEnabled {
-          let fade = CABasicAnimation(keyPath: "opacity")
-          fade.fromValue = 0
-          fade.toValue = 1
-          fade.duration = 0.18
-          fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-          compactTitleMask.add(fade, forKey: "titleFade")
+      // Crossfade with the large title, both driven by the finger, so a fast
+      // flick back up never pops the small title away while the large one
+      // is still fading in. The small title owns the last 40% of the range.
+      compactTitleMask.removeAllAnimations()
+      // Flutter shifts this whole view with the expanded title. Cancel that
+      // shift on the cover's compact title so it fades in where it rests.
+      if leadingTitleRowTop != nil, paneTitle === compactTitleContainer {
+        let shift = leadingTitleRowLift * max(0, collapseRange - offset) / collapseRange
+        if abs(shift - leadingTitleShift) > 0.01 {
+          compactTitleContainer.frame.origin.y -= shift - leadingTitleShift
+          leadingTitleShift = shift
         }
       }
+      let compactProgress = min(1, max(0, (offset - collapseRange * 0.6) / (collapseRange * 0.4)))
+      compactTitleMask.opacity = Float(collapsed ? 1 : compactProgress)
+      CATransaction.commit()
     }
   }
 
@@ -939,7 +978,9 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
   }
 
   private func makeControlGroup(_ actions: [[String: Any]]) -> UIBarButtonItem {
-    if actions.count == 1 && !standaloneControl {
+    // Horizontal headers mount only the custom view, so even a single
+    // text action needs a button outside the standard navigation bar.
+    if actions.count == 1 && !standaloneControl && !horizontalControls {
       let item = makeItem(actions[0])
       // Let UIKit retain its navigation typography and sizing for text actions
       // such as Edit/Done, rather than inheriting UIButton's default styling.
@@ -947,24 +988,12 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
         return item
       }
     }
-    let surface = UIVisualEffectView()
-    if #available(iOS 26.0, *) {
-      let glass = UIGlassEffect(style: .regular)
-      glass.isInteractive = true
-      surface.effect = glass
-      surface.cornerConfiguration = .capsule()
-    } else {
-      surface.backgroundColor = controlBackground
-    }
     // Use compact controls while retaining the 44-point minimum hit target.
     let controlSize: CGFloat = standaloneControl ? 48 : 44
-    surface.layer.cornerRadius = controlSize / 2
-    surface.layer.cornerCurve = .circular
-    surface.clipsToBounds = true
-    let stack = UIStackView()
-    stack.axis = .horizontal
-    stack.translatesAutoresizingMaskIntoConstraints = false
-    surface.contentView.addSubview(stack)
+    let (surface, stack) = NavigationControlCapsule.make(
+      controlSize: controlSize,
+      fallbackBackground: controlBackground
+    )
     for data in actions {
       let item = makeItem(data)
       let button: UIButton
@@ -1009,12 +1038,6 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
       }
       stack.addArrangedSubview(slot)
     }
-    NSLayoutConstraint.activate([
-      stack.leadingAnchor.constraint(equalTo: surface.contentView.leadingAnchor),
-      stack.trailingAnchor.constraint(equalTo: surface.contentView.trailingAnchor),
-      stack.topAnchor.constraint(equalTo: surface.contentView.topAnchor),
-      stack.bottomAnchor.constraint(equalTo: surface.contentView.bottomAnchor)
-    ])
     let item = UIBarButtonItem(customView: surface)
     #if canImport(UIKit, _version: 9127.0.85)
     if #available(iOS 27.1, *), actions.allSatisfy({ $0["keepInHeaderOnDuo"] as? Bool == true }) {
@@ -1141,3 +1164,37 @@ private final class IosNavigationBarView: NSObject, FlutterPlatformView {
     navigation.removeFromParent()
   }
 }
+
+#if canImport(UIKit, _version: 9127.0.85)
+@available(iOS 27.1, *)
+extension UIWindow {
+  var buzzRailGeometry: (center: CGFloat, top: CGFloat?)? {
+    let window = self
+    let inset = window.safeAreaInsets
+    let right = inset.right > 0 && inset.left == 0
+    let left = inset.left > 0 && inset.right == 0
+    guard inset.top == 0, right || left else { return nil }
+    let strip = CGRect(x: right ? window.bounds.width - inset.right : 0,
+                       y: 0, width: right ? inset.right : inset.left,
+                       height: window.bounds.height)
+    // Reserved-region frames include interactive margins. Remove those
+    // before finding the hardware axis; the safe-area strip is asymmetric.
+    let regions = window.reservedRegions(kind: .occlusion)
+      .filter { $0.isActive && $0.frame.intersects(strip) && $0.frame.midY < window.bounds.midY }
+      .sorted { $0.frame.minY < $1.frame.minY }
+    // Some hosts don't expose occlusions. The full safe-area inset includes
+    // content clearance; use UIKit's outer layout margin for the control,
+    // rather than centering it in that asymmetric inset.
+    guard let root = window.rootViewController else { return nil }
+    // Read the unobstructed edge: the strip-side margin has already been
+    // expanded to the safe area, while Flutter's controller reports a zero
+    // systemMinimumLayoutMargins despite its view's actual UIKit margins.
+    let margins = root.view.layoutMargins
+    let outerMargin = right ? margins.left : margins.right
+    let marginCenter = right ? window.bounds.width - outerMargin - 28 : outerMargin + 28
+    let center = regions.first.map { $0.frame.inset(by: $0.margins).midX } ?? marginCenter
+    guard strip.contains(CGPoint(x: center, y: strip.midY)) else { return nil }
+    return (center, regions.map { $0.frame.maxY }.max())
+  }
+}
+#endif

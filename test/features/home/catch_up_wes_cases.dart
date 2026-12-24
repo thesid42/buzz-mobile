@@ -117,45 +117,81 @@ void _wesRegressionTests() {
       );
     });
   }
-  testWidgets(
-    'summary jump reaches Solo after twelve variable-height mentions',
-    (tester) async {
-      await tester.binding.setSurfaceSize(const Size(390, 844));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
-      await _openHome(
-        tester,
-        inbox: buildInboxItems([
-          for (var i = 0; i < 12; i++)
-            feedMessage(
-              'mention-$i',
-              List.filled(i % 4 * 5 + 1, 'mention $i').join('\n'),
-            ),
-        ]),
-      );
-      await tester.tap(find.text('1 Solo update'));
-      await tester.pumpAndSettle();
-      expect(
-        find.text('Update in Walkthrough prep').hitTestable(),
-        findsOneWidget,
-      );
-    },
-  );
-  testWidgets('group DM shows the participant cluster and each sender byline', (
+  testWidgets('Solo card follows twelve variable-height mentions', (
     tester,
   ) async {
-    await tester.binding.setSurfaceSize(const Size(320, 960));
+    await tester.binding.setSurfaceSize(const Size(390, 844));
     addTearDown(() => tester.binding.setSurfaceSize(null));
-    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    await _openHome(
+      tester,
+      inbox: buildInboxItems([
+        for (var i = 0; i < 13; i++)
+          feedMessage(
+            'mention-$i',
+            List.filled(i % 4 * 5 + 1, 'mention $i').join('\n'),
+            at: 120 - i,
+          ),
+      ]),
+    );
+    // Swiping the first card promotes the next one out of the list.
+    final second = find.byKey(const ValueKey('mention-1'));
+    Finder control(String label) =>
+        find.descendant(of: second, matching: find.text(label));
+    await Scrollable.ensureVisible(
+      tester.element(control('See more')),
+      alignment: .8,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(control('See more'));
+    await tester.pumpAndSettle();
+    expect(control('Show less'), findsOneWidget);
+    await tester.drag(find.text('mention 0'), const Offset(-340, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('mention 0'), findsNothing);
+    expect(control('Show less'), findsOneWidget);
+    await _scrollToCard(tester, 'Solo');
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Update in Walkthrough prep').hitTestable(),
+      findsOneWidget,
+    );
+  });
+  Future<void> checkGroupDm(
+    WidgetTester tester,
+    int count,
+    double scale,
+  ) async {
+    await tester.runAsync(
+      () => (FontLoader(
+        'Inter',
+      )..addFont(rootBundle.load('assets/fonts/InterVariable.ttf'))).load(),
+    );
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(320, 960);
+    addTearDown(tester.view.reset);
+    tester.platformDispatcher.textScaleFactorTestValue = scale;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     final reactions = _Reactions();
     await _openHome(
       tester,
       includeDm: true,
-      groupDm: true,
+      dmPeers: count,
       completeWindow: false,
       reactions: reactions,
       viewer: root,
       inbox: buildInboxItems([
+        if (scale > 1 || count == 3)
+          FeedItem(
+            id: 'long-mention',
+            kind: 9,
+            pubkey: 'alexandra',
+            content: 'Review?',
+            createdAt: 120,
+            channelId: 'mobile',
+            channelName: 'mobile',
+            tags: const [],
+            category: 'mention',
+          ),
         for (var i = 0; i < 3; i++)
           FeedItem(
             id: 'older-$i',
@@ -172,6 +208,39 @@ void _wesRegressionTests() {
           ),
       ]),
     );
+    if (count == 3) {
+      final mention = find.byKey(const ValueKey('long-mention'));
+      await tester.scrollUntilVisible(
+        mention,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      final cue = find.descendant(
+        of: mention,
+        matching: find.text(' mentioned you in'),
+      );
+      expect(cue, findsOneWidget);
+      expect(
+        tester.renderObject<RenderParagraph>(cue).didExceedMaxLines,
+        isFalse,
+      );
+      expect(
+        find.bySemanticsLabel(RegExp('Alexandra Rivera mentioned you in')),
+        findsWidgets,
+      );
+    }
+    if (scale > 1) {
+      final cue = find.text('Alexandra Rivera mentioned you in');
+      await tester.scrollUntilVisible(
+        cue,
+        200,
+        scrollable: find.byType(Scrollable).first,
+      );
+      expect(
+        tester.renderObject<RenderParagraph>(cue).didExceedMaxLines,
+        isFalse,
+      );
+    }
     final card = find.byKey(const ValueKey('source:DM'));
     await tester.scrollUntilVisible(
       card,
@@ -181,36 +250,129 @@ void _wesRegressionTests() {
     expect(
       find.descendant(
         of: card,
-        matching: find.byKey(const ValueKey('typing-avatar-cluster')),
+        matching: find.byKey(const ValueKey('inbox-dm-avatars')),
       ),
       findsOneWidget,
+    );
+    final container = ProviderScope.containerOf(
+      tester.element(card),
+      listen: false,
+    );
+    final profiles = container.read(userCacheProvider.notifier) as _Profiles;
+    void namePeers() {
+      profiles.rename('other', 'Juniper');
+      for (var i = 2; i < count; i++) {
+        profiles.rename('guest-$i', 'Visitor $i');
+      }
+    }
+
+    if (count == 8 && scale > 1) {
+      namePeers();
+      await tester.pumpAndSettle();
+      final label = find.descendant(
+        of: card,
+        matching: find.textContaining(' +'),
+      );
+      expect(label, findsOneWidget);
+      final parts = tester.widget<Text>(label).data!.split(' +');
+      final shown = parts.first.split(', ').length;
+      expect(shown, inInclusiveRange(1, 5));
+      expect(parts.last, '${count - shown} more');
+      expect(
+        find.bySemanticsLabel(RegExp('DM with Honey, .*Visitor 7')),
+        findsWidgets,
+      );
+    } else if (scale > 1) {
+      final title = find.descendant(of: card, matching: find.text('Willow'));
+      expect(
+        tester.renderObject<RenderParagraph>(title).didExceedMaxLines,
+        isFalse,
+      );
+    }
+    if (count >= 5 && scale == 1) {
+      final overflow = find.descendant(
+        of: card,
+        matching: find.textContaining(RegExp(r'\+\d+ more')),
+      );
+      expect(overflow, findsOneWidget);
+      final names = find.descendant(
+        of: find.ancestor(of: overflow, matching: find.byType(Row)).first,
+        matching: find.textContaining('Honey'),
+      );
+      final shown = tester.widget<Text>(names).data!.split(', ').length;
+      expect(tester.widget<Text>(overflow).data, ' +${count - shown} more');
+      expect(tester.getCenter(names).dy, tester.getCenter(overflow).dy);
+      expect(
+        tester.renderObject<RenderParagraph>(overflow).didExceedMaxLines,
+        isFalse,
+      );
+    }
+    List<CatchUpEntry>? saved;
+    if (count == 5) {
+      final before = container.read(catchUpFeedProvider);
+      final labels = inboxDmLabelsProvider(
+        before.firstWhere((entry) => entry.id == 'source:DM').channel,
+      );
+      final originalLabels = container.read(labels);
+      profiles.rename('unrelated', 'Una');
+      await tester.pumpAndSettle();
+      expect(container.read(labels), same(originalLabels));
+      expect(container.read(catchUpFeedProvider), same(before));
+      profiles.rename(author, 'Hazel, Alexandria Montgomery');
+      namePeers();
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: card, matching: find.textContaining('Hazel')),
+        findsWidgets,
+      );
+      saved = [
+        container
+            .read(catchUpFeedProvider)
+            .firstWhere((entry) => entry.id == 'source:DM'),
+      ];
+    }
+    final cluster = find.byKey(const ValueKey('inbox-dm-avatars'));
+    final peers = find.descendant(
+      of: cluster,
+      matching: find.byType(AvatarImage),
+    );
+    final portraitCount = count.clamp(1, 5);
+    expect(peers, findsNWidgets(portraitCount));
+    for (var i = 0; i < portraitCount; i++) {
+      final face = tester.getRect(peers.at(i));
+      final next = tester.getRect(peers.at((i + 1) % portraitCount));
+      expect(
+        face.width - (face.center - next.center).distance,
+        closeTo(2, 0.01),
+      );
+    }
+    expect(
+      tester.getBottomLeft(find.text('See all messages')).dy,
+      lessThan(tester.getTopLeft(find.text('Earlier note 2')).dy),
     );
     expect(find.text('2 other replies'), findsNothing);
     expect(find.text('Earlier note 0'), findsNothing);
     final messageRow = find
         .ancestor(of: find.text('Earlier note 2'), matching: find.byType(Row))
         .first;
-    expect(
-      find.descendant(of: messageRow, matching: find.byType(AvatarImage)),
-      findsOneWidget,
+    final sender = find.descendant(
+      of: messageRow,
+      matching: find.byType(AvatarImage),
     );
+    expect(tester.getSize(cluster), tester.getSize(sender));
+    expect(tester.getTopLeft(cluster).dx, tester.getTopLeft(sender).dx);
     expect(
       find.descendant(of: messageRow, matching: find.byType(MessageAuthorMeta)),
       findsOneWidget,
     );
     expect(find.text('Previous'), findsNothing);
-    await tester.scrollUntilVisible(
-      find.descendant(of: card, matching: find.byTooltip('React with emoji')),
-      200,
-      scrollable: find.byType(Scrollable).first,
-    );
-    final react = find.descendant(
-      of: card,
-      matching: find.byTooltip('React with emoji'),
-    );
-    await Scrollable.ensureVisible(tester.element(react), alignment: .5);
+    expect(find.byTooltip('React with emoji'), findsNothing);
+    final target = find.text('Earlier note 2');
+    await Scrollable.ensureVisible(tester.element(target), alignment: .5);
     await tester.pumpAndSettle();
-    await tester.tap(react);
+    await tester.longPress(target);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('quick-reaction-more')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 350));
     tester
@@ -218,7 +380,8 @@ void _wesRegressionTests() {
         .onSelect('👍');
     await tester.pump();
     await tester.pumpAndSettle();
-    expect(reactions.target, 'DM');
+    expect(reactions.target, 'older-2');
+    expect(reactions.channel, 'DM');
     final state = ProviderScope.containerOf(tester.element(card));
     final visible = find.text('Earlier note 2');
     await Scrollable.ensureVisible(tester.element(visible), alignment: .5);
@@ -227,7 +390,44 @@ void _wesRegressionTests() {
     await tester.pumpAndSettle();
     expect(state.read(readStateProvider).contexts['msg:older-0'], 80);
     expect(card, findsNothing);
-  });
+    // Reopen the saved card before the same profile names are available.
+    if (saved != null) {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _openHome(
+        tester,
+        includeDm: true,
+        dmPeers: count,
+        viewer: root,
+        liveFeed: ValueNotifier(saved),
+        liveCount: ValueNotifier(1),
+      );
+      expect(saved.single.source, endsWith(', +2 more'));
+      expect(find.bySemanticsLabel(saved.single.source), findsOneWidget);
+      final suffix = find.descendant(
+        of: card,
+        matching: find.text(', +2 more'),
+      );
+      expect(suffix, findsOneWidget);
+      expect(
+        tester.renderObject<RenderParagraph>(suffix).didExceedMaxLines,
+        isFalse,
+      );
+    }
+  }
+
+  for (final (count, scale) in [
+    (2, 3.0),
+    (3, 1.0),
+    (4, 2.0),
+    (5, 1.0),
+    (8, 1.0),
+    (8, 2.0),
+  ]) {
+    testWidgets(
+      'group DM with $count participants shows portraits and each sender byline at ${scale}x',
+      (tester) => checkGroupDm(tester, count, scale),
+    );
+  }
   testWidgets(
     'a large thread previews the newest three replies and opens the full thread',
     (tester) async {
@@ -292,10 +492,7 @@ void _wesRegressionTests() {
       expect(targets, contains('reply-14'));
       expect(targets, isNot(contains('reply-11')));
       expect(
-        find.descendant(
-          of: card,
-          matching: find.text('View full conversation'),
-        ),
+        find.descendant(of: card, matching: find.text('See all messages')),
         findsNothing,
       );
       final full = find.descendant(
@@ -326,6 +523,43 @@ void _wesRegressionTests() {
     },
   );
 
+  testWidgets('a new reply holds the confirmed loop count during refresh', (
+    tester,
+  ) async {
+    List<InboxItem> replies(int count) => buildInboxItems([
+      for (var i = 0; i < count; i++)
+        FeedItem(
+          id: 'reply-$i',
+          kind: 9,
+          pubkey: author,
+          content: 'Reply $i',
+          createdAt: 100 + i,
+          channelId: 'mobile',
+          channelName: 'mobile',
+          tags: const [
+            ['e', root, '', 'reply'],
+          ],
+          category: 'activity',
+        ),
+    ]);
+    final inbox = ValueNotifier(replies(2));
+    addTearDown(inbox.dispose);
+    final relay = _ReactionRelay(serveThreadWindow: true);
+    await _openHome(tester, liveInbox: inbox, relay: relay);
+    await _scrollToCard(tester, 'Thread replies');
+    await tester.pumpAndSettle();
+    expect(find.text('3 more replies'), findsOneWidget);
+    final refresh = Completer<int>();
+    relay.nextDescendantCount = refresh.future;
+    inbox.value = replies(3);
+    await tester.pumpAndSettle();
+    expect(find.text('Reply 2'), findsOneWidget);
+    expect(find.text('3 more replies'), findsOneWidget);
+    expect(find.text('See all replies'), findsNothing);
+    refresh.complete(7);
+    await tester.pumpAndSettle();
+    expect(find.text('4 more replies'), findsOneWidget);
+  });
   testWidgets('Unreads keeps replies usable when a mounted opener is deleted', (
     tester,
   ) async {
@@ -335,11 +569,23 @@ void _wesRegressionTests() {
       relay: relay,
       page: ChannelUnreadsPage(
         channelId: 'mobile',
-        channelPageBuilder: (_) => const SizedBox(),
+        conversation: ConversationTarget(
+          channel: Channel(
+            id: 'mobile',
+            name: 'mobile',
+            channelType: 'stream',
+            visibility: 'private',
+            description: '',
+            createdBy: author,
+            createdAt: DateTime(2026),
+            memberCount: 2,
+            isMember: true,
+          ),
+        ),
       ),
       inbox: buildInboxItems([
         feedMessage(root, 'Original mention'),
-        for (var i = 0; i < 5; i++)
+        for (var i = 0; i < 4; i++)
           feedMessage('reply-$i', 'Reply $i', mention: false),
       ]),
     );
@@ -365,14 +611,16 @@ void _wesRegressionTests() {
     expect(tester.takeException(), isNull);
     await tester.pumpAndSettle();
     expect(opener, findsNothing);
-    final reply = find.text('Reply 4');
+    expect(find.text('Original message was deleted.'), findsOneWidget);
+    expect(find.text('See all replies'), findsOneWidget);
+    final reply = find.text('Reply 3');
     await tester.ensureVisible(reply);
     await tester.tap(reply);
     await tester.pumpAndSettle();
     final destination = tester.widget<ChannelDetailPage>(
       find.byType(ChannelDetailPage).last,
     );
-    expect(destination.initialMessageId, 'reply-4');
+    expect(destination.initialMessageId, 'reply-3');
     expect(destination.initialThreadRootId, root);
   });
   testWidgets('Reply on a nested DM opens the immediate parent', (
@@ -503,7 +751,7 @@ void _wesRegressionTests() {
     (tester) async {
       final pane = ConversationPaneController();
       await _openHome(tester, pane: pane);
-      await tester.tap(find.text('1 thread reply'));
+      await _scrollToCard(tester, 'Thread replies');
       await tester.pumpAndSettle();
       final id = CustomSemanticsAction.getIdentifier(
         const CustomSemanticsAction(label: 'Message actions'),

@@ -162,6 +162,8 @@ void main() {
     addTearDown(tester.view.reset);
     Future<(double, double)> measure({required bool landscape}) async {
       await tester.pumpWidget(const SizedBox());
+      final offset = ValueNotifier(0.0);
+      addTearDown(offset.dispose);
       final size = landscape ? const Size(951, 669) : const Size(669, 951);
       tester.view.physicalSize = size;
       late BuildContext metrics;
@@ -190,6 +192,7 @@ void main() {
                       active: true,
                       child: Builder(
                         builder: (context) => FrostedScaffold(
+                          navigationScrollOffset: offset,
                           appBar: const FrostedAppBar(
                             nativeTitle: 'Messages',
                             nativeLargeTitle: true,
@@ -238,6 +241,17 @@ void main() {
       final title = tester.getRect(
         find.byKey(const ValueKey('expanded-navigation-title')),
       );
+      final bar = find.byType(UiKitView);
+      final platformView = tester.state(bar);
+      for (final depth in [100.0, 0.0]) {
+        offset.value = depth;
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('expanded-navigation-title')),
+          depth == 0 ? findsOneWidget : findsNothing,
+        );
+        expect(tester.state(bar), same(platformView));
+      }
       return (
         title.top - tester.getBottomLeft(find.byKey(const Key('menu'))).dy,
         tester.getTopLeft(find.text('First row')).dy - title.bottom,
@@ -280,6 +294,8 @@ void main() {
                     actions: [
                       SizedBox(key: Key('action'), width: 44, height: 44),
                     ],
+                    bottom: SizedBox.expand(key: Key('chips')),
+                    bottomHeight: 48,
                   ),
                   body: const SizedBox.expand(),
                 );
@@ -301,6 +317,11 @@ void main() {
     final expanded = find.byKey(const ValueKey('expanded-navigation-title'));
     expect(expanded, findsOneWidget);
     expect(tester.getCenter(find.byKey(const Key('action'))).dy, 48);
+    // The title centers in its own row, above the chips.
+    expect(
+      tester.getRect(expanded).bottom,
+      lessThanOrEqualTo(tester.getTopLeft(find.byKey(const Key('chips'))).dy),
+    );
     offset.value = 100;
     await tester.pumpAndSettle();
     expect(expanded, findsNothing);

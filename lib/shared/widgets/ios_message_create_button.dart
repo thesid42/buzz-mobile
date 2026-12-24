@@ -13,6 +13,28 @@ import 'avatar_image.dart';
 import 'duo_toolbar.dart';
 import 'native_route_controls.dart';
 
+/// The width of a native glass chip showing [label]: the room a plain chip
+/// keeps around its label, plus, for a menu chip, native's 8pt image padding
+/// and the chevron.
+double nativeGlassChipWidth(
+  BuildContext context,
+  String label, {
+  bool menu = false,
+  TextStyle? labelStyle,
+}) =>
+    (TextPainter(
+      text: TextSpan(
+        text: label,
+        style:
+            labelStyle ??
+            filterChipTextStyle.copyWith(fontWeight: FontWeight.w600),
+      ),
+      textScaler: MediaQuery.textScalerOf(context),
+      textDirection: Directionality.of(context),
+    )..layout()).width +
+    28 +
+    (menu ? Grid.xxs + Grid.menuChevronSize : 0);
+
 /// The four desktop creation destinations, presented by UIKit on iOS.
 class IosMessageCreateButton extends HookConsumerWidget {
   const IosMessageCreateButton({
@@ -20,6 +42,7 @@ class IosMessageCreateButton extends HookConsumerWidget {
     required this.actions,
     this.label,
     this.labelFontSize,
+    this.labelFontWeight = FontWeight.w600,
     this.avatarUrl,
     this.avatarInitial,
     this.dividerBefore = const {},
@@ -37,6 +60,8 @@ class IosMessageCreateButton extends HookConsumerWidget {
     this.fillWidth = false,
     this.enabled = true,
     this.selectedIndex,
+    this.selected = false,
+    this.tintsSelection = true,
     this.eagerGestures = true,
     this.consumeOutsideTap = false,
     this.deferMenuActions = true,
@@ -52,6 +77,7 @@ class IosMessageCreateButton extends HookConsumerWidget {
   final Map<int, String> sectionTitles;
   final String? label;
   final double? labelFontSize;
+  final FontWeight labelFontWeight;
   final String? avatarUrl, avatarInitial;
   final String icon;
   final double? iconSize;
@@ -69,6 +95,12 @@ class IosMessageCreateButton extends HookConsumerWidget {
 
   /// Option marked with the native menu selection checkmark.
   final int? selectedIndex;
+
+  /// Shows the control's selected fill, as a selected filter chip does.
+  final bool selected;
+
+  /// Disable native tint when Flutter paints the selected background.
+  final bool tintsSelection;
 
   /// Capture gestures immediately; disable for rows inside a scroll view.
   final bool eagerGestures;
@@ -157,6 +189,7 @@ class IosMessageCreateButton extends HookConsumerWidget {
       'imageBytes': ?avatar,
       'label': ?label,
       'labelFontSize': ?labelFontSize,
+      'labelFontWeight': labelFontWeight.value,
       'showIconWithLabel': showIconWithLabel,
       'accessibilityLabel': accessibilityLabel,
       'menu': menu,
@@ -191,6 +224,8 @@ class IosMessageCreateButton extends HookConsumerWidget {
               'brightness': brightness.name,
               'foregroundColor': foreground,
               'enabled': enabled,
+              'selected': selected,
+              'tintsSelection': tintsSelection,
             }),
           );
         }
@@ -203,6 +238,7 @@ class IosMessageCreateButton extends HookConsumerWidget {
         iconSize,
         label,
         labelFontSize,
+        labelFontWeight,
         accessibilityLabel,
         enabled,
         selectedIndex,
@@ -214,6 +250,8 @@ class IosMessageCreateButton extends HookConsumerWidget {
         ...actions.expand((a) => [a.label, a.symbol, a.onPressed != null]),
         brightness,
         foreground,
+        selected,
+        tintsSelection,
       ],
     );
     return SizedBox(
@@ -253,6 +291,8 @@ class IosMessageCreateButton extends HookConsumerWidget {
           'brightness': brightness.name,
           'foregroundColor': foreground,
           'enabled': enabled,
+          'selected': selected,
+          'tintsSelection': tintsSelection,
         },
         creationParamsCodec: const StandardMessageCodec(),
         onPlatformViewCreated: (id) =>

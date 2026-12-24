@@ -1,6 +1,11 @@
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../shared/relay/relay.dart';
+import '../../../shared/relay/buzz_v1/activity_provider.dart'
+    show activityMuteTargetProvider;
+import '../../../shared/relay/buzz_v1/activity_storage.dart'
+    show activityStorageKey;
+import '../../../shared/relay/buzz_v1/activity_switch.dart';
 import '../../../shared/theme/theme_provider.dart';
 import '../../../shared/community/community_provider.dart';
 import 'channel_mutes_manager.dart';
@@ -8,6 +13,7 @@ import 'channel_mutes_storage.dart';
 
 class ChannelMutesState {
   final bool isReady;
+  final bool relayLoaded;
   final ChannelMuteStore store;
 
   /// Relay-confirmed mutes used to suppress channel row dots.
@@ -18,11 +24,19 @@ class ChannelMutesState {
 
   const ChannelMutesState({
     this.isReady = false,
+    this.relayLoaded = false,
     this.store = const ChannelMuteStore(),
     this.confirmedMutedChannelIds = const {},
     this.version = 0,
   });
 }
+
+/// The channels the reader has muted: the one set the channel list, Activity
+/// and push all follow.
+Set<String> mutedChannelIdsOf(ChannelMutesState mutes) => {
+  for (final entry in mutes.store.channels.entries)
+    if (entry.value.muted) entry.key,
+};
 
 class ChannelMutesNotifier extends Notifier<ChannelMutesState> {
   ChannelMutesManager? _manager;
@@ -39,7 +53,7 @@ class ChannelMutesNotifier extends Notifier<ChannelMutesState> {
     final relayConfig = ref.watch(relayConfigProvider);
     final sessionState = ref.watch(relaySessionProvider);
     // Rebuild when the active community changes (pubkey may differ).
-    ref.watch(activeCommunityProvider);
+    ref.watch(activeCommunityProvider.select((value) => value.value?.id));
 
     final nsec = relayConfig.nsec?.trim();
     final pubkey = ref.watch(myPubkeyProvider);
@@ -100,9 +114,24 @@ class ChannelMutesNotifier extends Notifier<ChannelMutesState> {
     );
   }
 
-  void muteChannel(String channelId) => _manager?.muteChannel(channelId);
+  void muteChannel(String channelId) => _edit(channelId, true);
 
-  void unmuteChannel(String channelId) => _manager?.unmuteChannel(channelId);
+  void unmuteChannel(String channelId) => _edit(channelId, false);
+
+  void _edit(String channelId, bool muted) {
+    final manager = _manager;
+    if (manager == null) return;
+    final scope = _confirmationScope;
+    if (BuzzV1ActivitySwitch.enabled && scope != null) {
+      final key = activityStorageKey(scope.$1, scope.$2);
+      ref.read(activityMuteTargetProvider)?.recordMute(key, channelId, muted);
+    }
+    if (muted) {
+      manager.muteChannel(channelId);
+    } else {
+      manager.unmuteChannel(channelId);
+    }
+  }
 
   void _emitManagerState(ChannelMutesManager manager) {
     if (_manager != manager) return;
@@ -117,6 +146,7 @@ class ChannelMutesNotifier extends Notifier<ChannelMutesState> {
     }
     state = ChannelMutesState(
       isReady: _isInitialized,
+      relayLoaded: manager.relayLoaded,
       store: manager.store,
       confirmedMutedChannelIds: _confirmedMutes.channelIds,
       version: state.version + 1,

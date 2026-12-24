@@ -17,8 +17,8 @@ class _SectionDialog extends HookConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final name = useTextEditingController();
+    useListenable(name);
     final icon = useState<String?>(null);
-    final placeholder = const Icon(BuzzIcons.smilePlus);
     ref.listen(relayConfigProvider, (_, _) {
       if (!inScope()) _closeOwnRoute(context);
     });
@@ -63,7 +63,9 @@ class _SectionDialog extends HookConsumerWidget {
                 icon: ChannelSectionEmoji(
                   value: icon.value,
                   size: 22,
-                  fallback: placeholder,
+                  fallback: icon.value == null
+                      ? const Icon(BuzzIcons.smilePlus)
+                      : const Icon(Icons.broken_image_outlined),
                 ),
                 onPressed: () {
                   FocusScope.of(context).unfocus();
@@ -89,7 +91,10 @@ class _SectionDialog extends HookConsumerWidget {
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('Cancel'),
         ),
-        FilledButton(onPressed: confirm, child: const Text('Create')),
+        FilledButton(
+          onPressed: name.text.trim().isEmpty ? null : confirm,
+          child: const Text('Create'),
+        ),
       ],
     );
   }

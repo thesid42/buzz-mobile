@@ -509,12 +509,10 @@ class HostedJourneyFixture {
     );
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
       const MethodChannel('buzz/hosted_hpke'),
-      (call) async => call.method == 'isSupported'
-          ? true
-          : {
-              'enc': Uint8List.fromList([4, ...List.filled(64, 2)]),
-              'ciphertext': Uint8List(48),
-            },
+      (call) async => {
+        'enc': Uint8List.fromList([4, ...List.filled(64, 2)]),
+        'ciphertext': Uint8List(48),
+      },
     );
     await tester.pumpWidget(
       WidgetHelpers.testable(
@@ -791,6 +789,7 @@ final class _Uploads extends MediaUploadService {
     required String mimeType,
     ValueChanged<double>? onProgress,
     UploadCancellationToken? cancellationToken,
+    MediaUploadUsage? usage,
   }) async {
     fixture.avatarUploads++;
     return BlobDescriptor(

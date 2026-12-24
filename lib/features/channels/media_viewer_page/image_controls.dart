@@ -69,11 +69,16 @@ class _MediaViewerCircleButton extends StatelessWidget {
   final String tooltip;
   final VoidCallback? onPressed;
 
+  /// Video runs under the button, so it needs the dark backing the transport
+  /// uses; a faint white circle disappears over light video.
+  final bool overVideo;
+
   const _MediaViewerCircleButton({
     super.key,
     required this.icon,
     required this.tooltip,
     required this.onPressed,
+    this.overVideo = false,
   });
 
   @override
@@ -99,10 +104,18 @@ class _MediaViewerCircleButton extends StatelessWidget {
       child: onPressed == null
           ? const SizedBox.shrink()
           : DecoratedBox(
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.16),
-                shape: BoxShape.circle,
-              ),
+              decoration: overVideo
+                  ? BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.55),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.10),
+                      ),
+                      shape: BoxShape.circle,
+                    )
+                  : BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.16),
+                      shape: BoxShape.circle,
+                    ),
               child: IconButton(
                 onPressed: onPressed,
                 tooltip: tooltip,
@@ -118,10 +131,12 @@ class _MediaViewerCloseButton extends StatelessWidget {
     super.key,
     required this.tooltip,
     required this.onPressed,
+    this.overVideo = false,
   });
 
   final String tooltip;
   final VoidCallback onPressed;
+  final bool overVideo;
 
   @override
   Widget build(BuildContext context) {
@@ -137,6 +152,7 @@ class _MediaViewerCloseButton extends StatelessWidget {
       icon: BuzzIcons.x,
       tooltip: tooltip,
       onPressed: onPressed,
+      overVideo: overVideo,
     );
   }
 }
@@ -187,4 +203,93 @@ bool _hasImageTransform(Matrix4 transform) {
     }
   }
   return false;
+}
+
+/// A hairline across the top that fills as the copy of [url] the viewer
+/// zooms into downloads, so a photo that is about to sharpen says so. It
+/// fades in, so a copy read from disk doesn't flash it, and fades out once
+/// the copy shows or fails.
+class _FullResolutionLoadingBar extends HookConsumerWidget {
+  const _FullResolutionLoadingBar({
+    super.key,
+    required this.url,
+    required this.variant,
+  });
+
+  final String url;
+
+  /// See [MediaImageProvider.variant]; null for the original.
+  final MediaVariant? variant;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final progress = useState<double?>(null);
+    final settled = useState(false);
+    useEffect(() {
+      ImageStream? stream;
+      late final ImageStreamListener listener;
+      // Progress needs no frames, so stop listening once the load ends;
+      // otherwise an animated image would keep delivering them.
+      void settle() {
+        settled.value = true;
+        stream?.removeListener(listener);
+        stream = null;
+      }
+
+      listener = ImageStreamListener(
+        (image, _) {
+          // Each listener owns the image handle it receives.
+          image.dispose();
+          settle();
+        },
+        onChunk: (event) {
+          final total = event.expectedTotalBytes;
+          progress.value = total == null || total <= 0
+              ? null
+              : event.cumulativeBytesLoaded / total;
+        },
+        onError: (_, _) => settle(),
+      );
+      // After the frame, so an original already in memory, which reports
+      // at once, doesn't change state during this build.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!context.mounted) return;
+        // Assigned before listening, since an image in memory reports
+        // during addListener.
+        final resolved = stream = fullResolutionMediaImageProvider(
+          ref,
+          url,
+          variant: variant,
+        ).resolve(createLocalImageConfiguration(context));
+        resolved.addListener(listener);
+      });
+      return () => stream?.removeListener(listener);
+    }, [url, variant]);
+
+    // Decorative: the photo is already on screen, so screen readers skip it.
+    return ExcludeSemantics(
+      child: IgnorePointer(
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(begin: 0, end: settled.value ? 0 : 1),
+          duration: reduceMotionOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 250),
+          curve: Curves.easeIn,
+          builder: (context, opacity, child) => opacity == 0 && settled.value
+              ? const SizedBox.shrink()
+              : Opacity(opacity: opacity, child: child),
+          child: LinearProgressIndicator(
+            // Under reduced motion an unknown size shows a still, faint track
+            // instead of the sliding indeterminate bar.
+            value: progress.value ?? (reduceMotionOf(context) ? 0 : null),
+            minHeight: 1,
+            color: Colors.white70,
+            backgroundColor: progress.value == null && reduceMotionOf(context)
+                ? Colors.white24
+                : Colors.transparent,
+          ),
+        ),
+      ),
+    );
+  }
 }

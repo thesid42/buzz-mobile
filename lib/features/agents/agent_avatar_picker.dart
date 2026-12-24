@@ -46,7 +46,11 @@ class AgentAvatarSelection {
       _uploaded = null;
     }
     final upload = _uploaded ??= service
-        .uploadBytes(bytes!, mimeType: 'image/png')
+        .uploadBytes(
+          bytes!,
+          mimeType: 'image/png',
+          usage: MediaUploadUsage.avatar,
+        )
         .then((value) => value.url);
     try {
       return await upload;
@@ -274,6 +278,9 @@ class AgentAvatarPicker extends HookConsumerWidget {
                           ? characterPoster(selection.url!)
                           : null,
                       size: previewSize,
+                      // Browsing characters streams; only a chosen
+                      // character's clip is saved.
+                      saveClip: false,
                       fallback: const Icon(Icons.smart_toy_outlined, size: 80),
                     ),
                   ),
