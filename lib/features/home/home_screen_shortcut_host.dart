@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
+import '../../shared/widgets/native_profile_sheet.dart';
 import '../../shared/me/default_agent.dart';
 import '../../shared/profile/user_cache_provider.dart';
 import '../../shared/shortcuts/home_screen_shortcuts.dart';
@@ -17,15 +18,22 @@ import '../../shared/widgets/adaptive_conversation_pane.dart';
 class HomeScreenShortcutHost extends HookConsumerWidget {
   const HomeScreenShortcutHost({
     required this.newChat,
+    this.leaveSearch,
     required this.newDm,
     required this.onAgents,
     required this.openBestieConversation,
+    required this.covering,
     super.key,
   });
 
+  final bool Function()? leaveSearch;
   final ValueListenable<VoidCallback?> newChat;
   final ValueListenable<VoidCallback?> newDm;
   final ValueChanged<BuildContext> onAgents;
+
+  /// Wraps an action that opens over Home with Home's cover check, so it
+  /// can't end a voice note recorded in a chat Home keeps beneath it.
+  final VoidCallback? Function(VoidCallback?) covering;
   final Future<void> Function(BuildContext, WidgetRef, String pubkey)
   openBestieConversation;
 
@@ -93,22 +101,30 @@ class HomeScreenShortcutHost extends HookConsumerWidget {
       () {
         if (pendingShortcut == null || !resumed) return null;
         final VoidCallback? run = switch (pendingShortcut) {
-          HomeScreenShortcut.newChat => startChat,
-          HomeScreenShortcut.newDm => startDm,
+          HomeScreenShortcut.newChat => covering(startChat),
+          HomeScreenShortcut.newDm => covering(startDm),
           // Wait for this community's Bestie before choosing a destination.
           HomeScreenShortcut.messageBestie
               when bestie.isLoading || bestie.hasError =>
             null,
           HomeScreenShortcut.messageBestie => switch (bestiePubkey) {
             // A shortcut published for another community's Bestie.
-            null => () => onAgents(context),
+            null => covering(() => onAgents(context)),
             final pubkey => () => unawaited(
               openBestieConversation(context, ref, pubkey),
             ),
           },
         };
         // Navigation and notifier writes must wait until this build finishes.
-        WidgetsBinding.instance.addPostFrameCallback((_) {
+        WidgetsBinding.instance.addPostFrameCallback((_) async {
+          if (!context.mounted ||
+              pendingHomeScreenShortcut.value != pendingShortcut ||
+              WidgetsBinding.instance.lifecycleState !=
+                  AppLifecycleState.resumed) {
+            return;
+          }
+          final dismissal = dismissNativeProfilesForNavigation();
+          if (dismissal != null) await dismissal;
           if (!context.mounted ||
               WidgetsBinding.instance.lifecycleState !=
                   AppLifecycleState.resumed ||
@@ -140,7 +156,7 @@ class HomeScreenShortcutHost extends HookConsumerWidget {
           if (run == null) return;
           poppedFor.value = null;
           pendingHomeScreenShortcut.value = null;
-          run();
+          if (leaveSearch?.call() ?? true) run();
         });
         return null;
       },

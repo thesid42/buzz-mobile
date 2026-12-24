@@ -68,9 +68,12 @@ class _MessageBubble extends HookConsumerWidget {
       message.pubkey,
       currentPubkey,
     );
+    final users = ref.read(userCacheProvider.notifier);
     final profile =
         ref.watch(userCacheProvider.select((cache) => cache[pk])) ??
-        ref.read(userCacheProvider.notifier).get(pk);
+        users.get(pk);
+    // A name only a background lookup cached still gets its verified name.
+    if (users.needsSeenTracking(pk)) users.trackSeen([pk]);
     final displayName = watchChannelIdentityLabel(ref, currentChannelId, pk);
     final isAgent =
         ref.watch(agentMentionPubkeysProvider(currentChannelId)).contains(pk) ||
@@ -165,16 +168,15 @@ class _MessageBubble extends HookConsumerWidget {
             // MessageContent handles mention, channel-link, and media taps.
             onTap: (!hasReplies && !hasLocalReplies) || readAllMessages == null
                 ? null
-                : () => Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => ThreadDetailPage(
-                        threadHead: message,
-                        allMessages: readAllMessages!(),
-                        channelId: currentChannelId,
-                        currentPubkey: currentPubkey,
-                        isMember: isMember,
-                        isArchived: isArchived,
-                      ),
+                : () => pushThreadPage(
+                    context,
+                    ThreadDetailPage(
+                      threadHead: message,
+                      allMessages: readAllMessages!(),
+                      channelId: currentChannelId,
+                      currentPubkey: currentPubkey,
+                      isMember: isMember,
+                      isArchived: isArchived,
                     ),
                   ),
             child: Padding(
@@ -218,12 +220,14 @@ class _MessageBubble extends HookConsumerWidget {
                                       onToggle: (emoji) => toggleReaction(
                                         context,
                                         container,
+                                        currentChannelId,
                                         message,
                                         emoji,
                                       ),
                                       showAddButton: isMember && !isArchived,
                                       onAddReaction: addReactionPickerFor(
                                         context: context,
+                                        channelId: currentChannelId,
                                         message: message,
                                       ),
                                     ),
@@ -373,21 +377,17 @@ class _MessageBubble extends HookConsumerWidget {
                                             ? null
                                             : () {
                                                 if (!context.mounted) return;
-                                                Navigator.of(context).push(
-                                                  MaterialPageRoute<void>(
-                                                    builder: (_) =>
-                                                        ThreadDetailPage(
-                                                          threadHead: message,
-                                                          allMessages:
-                                                              readAllMessages!(),
-                                                          channelId:
-                                                              currentChannelId,
-                                                          currentPubkey:
-                                                              currentPubkey,
-                                                          isMember: isMember,
-                                                          isArchived:
-                                                              isArchived,
-                                                        ),
+                                                pushThreadPage(
+                                                  context,
+                                                  ThreadDetailPage(
+                                                    threadHead: message,
+                                                    allMessages:
+                                                        readAllMessages!(),
+                                                    channelId: currentChannelId,
+                                                    currentPubkey:
+                                                        currentPubkey,
+                                                    isMember: isMember,
+                                                    isArchived: isArchived,
                                                   ),
                                                 );
                                               },

@@ -97,8 +97,17 @@ class _MessageImageStack extends HookConsumerWidget {
           final physicalDecodeWidth =
               (cardWidth * MediaQuery.devicePixelRatioOf(context))
                   .ceilToDouble();
-          final providers = [
+          final dataSaver = ref.watch(dataSaverProvider) ?? false;
+          final variants = [
             for (final item in items)
+              MediaVariant.covering(
+                physicalDecodeWidth,
+                item.aspectRatio,
+                dataSaver: dataSaver,
+              ),
+          ];
+          final providers = [
+            for (final (i, item) in items.indexed)
               if (item.isVideo && item.posterUrl == null)
                 null
               else
@@ -109,6 +118,8 @@ class _MessageImageStack extends HookConsumerWidget {
                     url: item.isVideo ? item.posterUrl! : item.url,
                     auth: auth,
                     client: ref.watch(mediaHttpClientProvider),
+                    diskCache: ref.watch(mediaDiskCacheProvider),
+                    variant: variants[i],
                   ),
                 ),
           ];
@@ -141,6 +152,8 @@ class _MessageImageStack extends HookConsumerWidget {
                   client: ref.read(mediaHttpClientProvider),
                   index: selected,
                 );
+                // Unknown counts as on, so a missing answer spends nothing.
+                final dataSaverOn = ref.read(dataSaverProvider) ?? true;
                 await WidgetsBinding.instance.endOfFrame;
                 if (!context.mounted) return;
                 final gallery = await NativePhotoZoomPreview.open(
@@ -154,6 +167,10 @@ class _MessageImageStack extends HookConsumerWidget {
                       videoFiles!.load(index, items[index].url),
                   previewProvider: providers[selected],
                   previewProviders: providers,
+                  // Like the Flutter viewer: originals as soon as the gallery
+                  // opens, or under data saver the large copy, and only on a
+                  // zoom.
+                  loadImagesOnZoom: dataSaverOn,
                   providers: [
                     for (final item in items)
                       ResizeImage.resizeIfNeeded(
@@ -163,6 +180,10 @@ class _MessageImageStack extends HookConsumerWidget {
                           url: item.url,
                           auth: auth,
                           client: ref.read(mediaHttpClientProvider),
+                          diskCache: ref.read(mediaDiskCacheProvider),
+                          variant: dataSaverOn ? MediaVariant.large : null,
+                          // A zoom: a saved smaller copy never stands in.
+                          fullResolution: true,
                         ),
                       ),
                   ],
@@ -185,8 +206,22 @@ class _MessageImageStack extends HookConsumerWidget {
                 if (!gallery || !context.mounted) return;
               }
               if (items[selected].isVideo) {
+                final indices = [
+                  for (var i = 0; i < items.length; i++)
+                    if (items[i].isVideo) i,
+                ];
                 openVideoViewer(
                   context,
+                  videos: [
+                    for (final i in indices)
+                      (url: items[i].url, poster: items[i].posterUrl),
+                  ],
+                  initialIndex: indices.indexOf(selected),
+                  onSelectionChanged: (index) {
+                    if (context.mounted) {
+                      settle(indices[index].toDouble(), instant: true);
+                    }
+                  },
                   videoUrl: items[selected].url,
                   posterUrl: items[selected].posterUrl,
                   onReply: onReply,
@@ -232,6 +267,7 @@ class _MessageImageStack extends HookConsumerWidget {
                 : MediaImage(
                     url: item.isVideo ? item.posterUrl! : item.url,
                     decodeWidth: decodeWidth,
+                    variant: variants[i],
                     fit: BoxFit.cover,
                     semanticLabel: items.length == 1
                         ? null
@@ -299,8 +335,10 @@ class _MessageImageStack extends HookConsumerWidget {
           }
 
           if (items.length == 1) {
-            const tilts = [1.0, 3.0, 5.58];
-            final degrees = tilts[items.single.url.hashCode % tilts.length];
+            const videoTilts = [1.0, 3.0, 5.58];
+            final degrees = items.single.isVideo
+                ? videoTilts[items.single.url.hashCode % videoTilts.length]
+                : 0.0;
             final angle = degrees * math.pi / 180;
             final extent = cardWidth * (math.cos(angle) + math.sin(angle));
             final alignment = mirrored
@@ -315,18 +353,20 @@ class _MessageImageStack extends HookConsumerWidget {
                   label: items.single.semanticLabel,
                   child: InkWell(
                     key: ValueKey(
-                      'message-media-image-preview:${items.single.url}',
+                      'message-media-${items.single.isVideo ? 'video' : 'image'}-preview:${items.single.url}',
                     ),
-                    onTap: () => openImageViewer(
-                      context,
-                      imageUrl: items.single.url,
-                      heroTag: tags.single,
-                      semanticLabel: items.single.semanticLabel,
-                      previewDecodeWidth: decodeWidth,
-                      aspectRatio: items.single.aspectRatio,
-                      onReply: onReply,
-                      onMore: onMore,
-                    ),
+                    onTap: items.single.isVideo
+                        ? open
+                        : () => openImageViewer(
+                            context,
+                            imageUrl: items.single.url,
+                            heroTag: tags.single,
+                            semanticLabel: items.single.semanticLabel,
+                            previewDecodeWidth: decodeWidth,
+                            aspectRatio: items.single.aspectRatio,
+                            onReply: onReply,
+                            onMore: onMore,
+                          ),
                     child: SizedBox(
                       width: extent,
                       height: extent + Grid.xxs,

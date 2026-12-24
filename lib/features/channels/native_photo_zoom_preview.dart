@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import '../../shared/relay/media_image.dart';
+import '../../shared/widgets/app_route_observer.dart';
 import '../../shared/widgets/ios_navigation_metrics.dart';
 
 /// Message-scoped actions shared with the Flutter gallery.
@@ -47,13 +48,15 @@ class NativePhotoZoomPreview {
     required int initialIndex,
     required Future<void> Function(int) onSelect,
     VoidCallback? onReply,
+    bool loadImagesOnZoom = false,
     NativePhotoActions? actions,
     Set<int> videoIndices = const {},
     Future<String?> Function(int)? loadVideo,
   }) async {
     if (!enabled || defaultTargetPlatform != TargetPlatform.iOS) return true;
+    final isVideo = videoIndices.contains(initialIndex);
     // Metadata wins over the extension (e.g. a GIF served at a .jpg URL).
-    for (var i = 0; i < urls.length; i++) {
+    for (var i = 0; !isVideo && i < urls.length; i++) {
       if (videoIndices.contains(i)) continue;
       final mime = mimeTypes?[i]?.split(';').first.trim().toLowerCase();
       final path = Uri.tryParse(urls[i])?.path.toLowerCase() ?? '';
@@ -79,10 +82,37 @@ class NativePhotoZoomPreview {
     if (_presenting) return false;
     _presenting = true;
     final session = ++_session;
+    final sourceRoutes = isVideo
+        ? _containingRoutes(context)
+        : const <ModalRoute<dynamic>>[];
     _PhotoWindow? window;
     try {
-      if (await channel.invokeMethod<bool>('isSupported') != true) return true;
-      if (!context.mounted) return false;
+      if (!context.mounted || !_routesAreCurrent(sourceRoutes)) return false;
+      if (isVideo) {
+        final path = await _loadTappedVideo(
+          context,
+          sourceRoutes,
+          () async => loadVideo?.call(initialIndex),
+        );
+        if (path == null ||
+            !context.mounted ||
+            !_routesAreCurrent(sourceRoutes)) {
+          return false;
+        }
+        final key = sourceKeys[initialIndex];
+        final reduceMotion = MediaQuery.disableAnimationsOf(context);
+        final thumbnail = reduceMotion ? null : await _snapshot(key);
+        if (!context.mounted || !_routesAreCurrent(sourceRoutes)) return false;
+        final result = await channel.invokeMethod<String>('presentVideo', {
+          ...?_geometry(key),
+          'bytes': thumbnail,
+          'path': path,
+          'reduceMotion': reduceMotion,
+        });
+        return result != 'closed' &&
+            context.mounted &&
+            _routesAreCurrent(sourceRoutes);
+      }
       final configuration = createLocalImageConfiguration(context);
       final reduceMotion = MediaQuery.disableAnimationsOf(context);
       final railMetrics = IosNavigationMetrics.of(context);
@@ -99,22 +129,11 @@ class NativePhotoZoomPreview {
       });
       window = loads;
       final initialPoster = previewProvider ?? previewProviders?[initialIndex];
-      final isVideo = videoIndices.contains(initialIndex);
-      final posterLoad = isVideo && initialPoster != null
-          ? loads.load(initialIndex, initialPoster, preview: true)
-          : null;
-      // Only wait for PNG encoding when the poster was already decoded.
-      // Network-backed posters must never delay opening playable video.
-      final cachedPoster =
-          loads.loads[(initialIndex, true)]?.receivedFrame == true;
-      final bytes = isVideo
-          ? (cachedPoster ? await posterLoad : null) ??
-                await _snapshot(sourceKeys[initialIndex])
-          : await loads.load(
-              initialIndex,
-              initialPoster ?? providers[initialIndex],
-              preview: true,
-            );
+      final bytes = await loads.load(
+        initialIndex,
+        initialPoster ?? providers[initialIndex],
+        preview: true,
+      );
       if (bytes == null) return true;
       if (!context.mounted) return false;
       final geometry = _geometry(sourceKeys[initialIndex]);
@@ -147,7 +166,12 @@ class NativePhotoZoomPreview {
                 : loads.load(index, provider, preview: true);
           case 'image':
             if (videoIndices.contains(index)) return null;
-            return loads.load(index, providers[index]);
+            // Otherwise native asks on every swipe, not just on a zoom.
+            return loads.load(
+              index,
+              providers[index],
+              retryFailed: loadImagesOnZoom,
+            );
           case 'select':
             loads.select(index);
             await onSelect(index).timeout(const Duration(seconds: 2));
@@ -171,6 +195,7 @@ class NativePhotoZoomPreview {
         'session': session,
         'labels': labels,
         'videoIndices': videoIndices.toList(),
+        'loadImagesOnZoom': loadImagesOnZoom,
         'initialIndex': initialIndex,
         'canReply': onReply != null,
         'canMore': actions != null,
@@ -180,30 +205,93 @@ class NativePhotoZoomPreview {
         'railWindowWidth': railMetrics.windowSize?.width,
         'railWindowHeight': railMetrics.windowSize?.height,
       });
-      if (posterLoad != null && !cachedPoster) {
-        unawaited(
-          posterLoad
-              .then((poster) async {
-                if (poster != null &&
-                    !loads.disposed &&
-                    loads.index == initialIndex) {
-                  await loads.onFrame(initialIndex, poster);
-                }
-              })
-              .catchError((Object _) {}),
-        );
-      }
       final result = await presentation;
       if (result == 'reply' && context.mounted) onReply?.call();
       return result == null || result == 'unavailable';
     } catch (_) {
       // Preserve the established gallery and its error handling on bridge failure.
-      return context.mounted;
+      return context.mounted && _routesAreCurrent(sourceRoutes);
     } finally {
       window?.dispose();
       channel.setMethodCallHandler(null);
       _presenting = false;
     }
+  }
+
+  // A chat can remain current in its detail navigator while Search or Activity
+  // covers the entire workspace on an enclosing navigator.
+  static List<ModalRoute<dynamic>> _containingRoutes(BuildContext context) {
+    final routes = <ModalRoute<dynamic>>[];
+    for (var route = ModalRoute.of(context); route != null;) {
+      routes.add(route);
+      final navigator = route.navigator;
+      route = navigator == null ? null : ModalRoute.of(navigator.context);
+    }
+    return routes;
+  }
+
+  static bool _routesAreCurrent(List<ModalRoute<dynamic>> routes) =>
+      routes.every((route) => route.isCurrent);
+
+  // Keep fast opens direct. For slower downloads the dialog can be dismissed
+  // while the caller disposes the request and its temporary file.
+  static Future<String?> _loadTappedVideo(
+    BuildContext context,
+    List<ModalRoute<dynamic>> sourceRoutes,
+    Future<String?> Function() load,
+  ) async {
+    final navigator = Navigator.of(context);
+    final cancelled = Completer<String?>();
+    void cancel() {
+      if (!cancelled.isCompleted) cancelled.complete(null);
+    }
+
+    final routeObserver = _VideoSourceRouteObserver(cancel);
+    // The loading dialog covers the nearest route itself.
+    for (final route in sourceRoutes.skip(1)) {
+      appRouteObserver.subscribe(routeObserver, route);
+    }
+    DialogRoute<void>? progress;
+    final timer = Timer(const Duration(milliseconds: 250), () {
+      if (!context.mounted || !_routesAreCurrent(sourceRoutes)) {
+        cancel();
+        return;
+      }
+      final dialog = DialogRoute<void>(
+        context: context,
+        builder: (context) => AlertDialog(
+          content: const Text('Loading video…'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
+            ),
+          ],
+        ),
+      );
+      progress = dialog;
+      unawaited(navigator.push(dialog).then((_) => cancel()));
+    });
+    String? path;
+    try {
+      path = await Future.any([load(), cancelled.future]);
+    } finally {
+      appRouteObserver.unsubscribe(routeObserver);
+      timer.cancel();
+      final dialog = progress;
+      if (dialog != null && dialog.isActive) navigator.removeRoute(dialog);
+    }
+    if (path == null &&
+        !cancelled.isCompleted &&
+        context.mounted &&
+        _routesAreCurrent(sourceRoutes)) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('Video could not load. Tap the video to retry.'),
+        ),
+      );
+    }
+    return path;
   }
 
   static Future<Uint8List?> _snapshot(GlobalKey key) async {
@@ -242,6 +330,18 @@ class NativePhotoZoomPreview {
   }
 }
 
+class _VideoSourceRouteObserver extends RouteAware {
+  _VideoSourceRouteObserver(this.cancel);
+
+  final VoidCallback cancel;
+
+  @override
+  void didPushNext() => cancel();
+
+  @override
+  void didPop() => cancel();
+}
+
 // At most five nearby photos, at preview and full resolution. Moving the window
 // abandons stale downloads; closing also releases all listeners and PNG bytes.
 class _PhotoWindow {
@@ -256,9 +356,14 @@ class _PhotoWindow {
     int value,
     ImageProvider<Object> provider, {
     bool preview = false,
+    bool retryFailed = false,
   }) {
     if (disposed || (value - index).abs() > 2) return Future.value(null);
-    return (loads[(value, preview)] ??= _PhotoLoad(
+    final existing = loads[(value, preview)];
+    if (existing != null && !(retryFailed && existing.failed)) {
+      return existing.result;
+    }
+    return (loads[(value, preview)] = _PhotoLoad(
       provider,
       configuration,
       shouldForwardFrame: () => !disposed && value == index,
@@ -322,6 +427,7 @@ class _PhotoLoad {
   bool disposed = false;
   bool detached = false;
   bool receivedFrame = false;
+  bool failed = false;
 
   // One encoding and one latest frame per load, including while the platform
   // channel is busy. Never queue an animation's entire decoded frame history.
@@ -375,7 +481,10 @@ class _PhotoLoad {
     if (disposed) return;
     disposed = true;
     timer.cancel();
-    if (!first.isCompleted) first.complete(null);
+    if (!first.isCompleted) {
+      failed = true;
+      first.complete(null);
+    }
     nextFrame?.dispose();
     nextFrame = null;
     detach();

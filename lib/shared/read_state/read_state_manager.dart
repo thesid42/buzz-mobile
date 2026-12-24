@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -7,6 +8,7 @@ import 'package:nostr/nostr.dart' as nostr;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../crypto/nip44.dart';
+import '../relay/buzz_v1/activity_switch.dart';
 import '../relay/relay.dart';
 import '../relay/read_state_snapshot.dart';
 import 'read_state_format.dart';
@@ -22,124 +24,7 @@ part 'read_state_capacity.dart';
 part 'read_state_overrides.dart';
 part 'read_state_retry.dart';
 
-class ReadStateCrypto {
-  final Uint8List conversationKey;
-  final String Function(Uint8List conversationKey, String ciphertext) _decrypt;
-  final int _maxRetainedLength;
-
-  /// Plaintext by ciphertext, least recently used first. Under one NIP-44
-  /// key a ciphertext always decrypts the same, and each publish and resume
-  /// re-reads up to [readStateFetchLimit] of our own blobs, so repeats of the
-  /// pure-Dart, UI-isolate decrypt are served from this memo.
-  final Map<String, String> _plaintextByCiphertext = {};
-  int _retainedLength = 0;
-
-  /// Parsed blob by ciphertext, kept only while the ciphertext's plaintext is
-  /// retained above, so it shares that entry's lifetime and eviction.
-  /// [ReadStateBlob] is immutable.
-  final Map<String, (int, ReadStateBlob?)> _blobByCiphertext = {};
-
-  /// Upper bound on the code units the memo retains (keys and plaintexts).
-  /// A slot's blob costs up to about 95,000, so this holds about 80 slots;
-  /// a bound below the live slots' total would evict each entry before its
-  /// next use (27 slots measured about 2.6M).
-  static const defaultMaxRetainedLength = 8000000;
-
-  ReadStateCrypto._(
-    this.conversationKey, {
-    String Function(Uint8List conversationKey, String ciphertext) decrypt =
-        nip44Decrypt,
-    int maxRetainedLength = defaultMaxRetainedLength,
-  }) : _decrypt = decrypt,
-       _maxRetainedLength = maxRetainedLength;
-
-  /// Builds a crypto around a known key with a counting or bounded memo.
-  @visibleForTesting
-  ReadStateCrypto.forTesting(
-    Uint8List conversationKey, {
-    String Function(Uint8List conversationKey, String ciphertext) decrypt =
-        nip44Decrypt,
-    int maxRetainedLength = defaultMaxRetainedLength,
-  }) : this._(
-         conversationKey,
-         decrypt: decrypt,
-         maxRetainedLength: maxRetainedLength,
-       );
-
-  static ReadStateCrypto? tryCreate({
-    required String nsec,
-    required String pubkey,
-  }) {
-    try {
-      final privkeyHex = nostr.Nip19.decode(payload: nsec).data;
-      if (privkeyHex.isEmpty || pubkey.isEmpty) {
-        return null;
-      }
-      return ReadStateCrypto._(getConversationKey(privkeyHex, pubkey));
-    } catch (e) {
-      debugPrint('[ReadStateManager] crypto init failed: $e');
-      return null;
-    }
-  }
-
-  String encrypt(String plaintext) {
-    final ciphertext = nip44Encrypt(conversationKey, plaintext);
-    // The relay echoes this blob back, and the next publish fetches it.
-    _remember(ciphertext, plaintext);
-    return ciphertext;
-  }
-
-  /// Throws on a ciphertext that does not decrypt, every time: failures are
-  /// never memoized.
-  String decrypt(String ciphertext) {
-    final known = _plaintextByCiphertext.remove(ciphertext);
-    if (known != null) {
-      // Most recently used goes last, so superseded blobs are evicted first.
-      _plaintextByCiphertext[ciphertext] = known;
-      return known;
-    }
-    final plaintext = _decrypt(conversationKey, ciphertext);
-    _remember(ciphertext, plaintext);
-    return plaintext;
-  }
-
-  ReadStateBlob? memoBlob(
-    String ciphertext,
-    int version,
-    ReadStateBlob? Function() parse,
-  ) {
-    final known = _blobByCiphertext[ciphertext];
-    if (known != null && known.$1 == version) return known.$2;
-    final blob = parse();
-    if (_plaintextByCiphertext.containsKey(ciphertext)) {
-      _blobByCiphertext[ciphertext] = (version, blob);
-    }
-    return blob;
-  }
-
-  @visibleForTesting
-  int get retainedBlobs => _blobByCiphertext.length;
-
-  void _remember(String ciphertext, String plaintext) {
-    final cost = ciphertext.length + plaintext.length;
-    if (cost > _maxRetainedLength) return;
-    final replaced = _plaintextByCiphertext.remove(ciphertext);
-    if (replaced != null) {
-      _retainedLength -= ciphertext.length + replaced.length;
-    }
-    _plaintextByCiphertext[ciphertext] = plaintext;
-    _retainedLength += cost;
-    while (_retainedLength > _maxRetainedLength) {
-      final oldest = _plaintextByCiphertext.keys.first;
-      final dropped = _plaintextByCiphertext.remove(oldest)!;
-      _blobByCiphertext.remove(oldest);
-      _retainedLength -= oldest.length + dropped.length;
-    }
-  }
-
-  @visibleForTesting
-  int get retainedLength => _retainedLength;
-}
+part 'read_state_crypto.dart';
 
 enum _ApplyRemoteContextResult { unchanged, advanced }
 
@@ -153,11 +38,18 @@ class ReadStateManager {
   final SignedEventRelay? _signedEventRelay;
   final bool _remoteEnabled;
   final VoidCallback _onChanged;
+  final VoidCallback? onSnapshotChanged;
   // Whether the relay session is connected. A reconnect re-syncs on its own,
   // so retries wait for one while disconnected.
   final bool Function() _isConnected;
 
   late final Object _journalOwner;
+  late final Map<String, int> _pendingViewportReads;
+  Map<String, int> _journalViewportReads = {};
+  int _readsGeneration = 0;
+  // The stored side record's generation at hydration. An older build drops
+  // `readsGen`, so the journal's alone could repeat a leftover record's.
+  int _storedViewportGeneration = 0;
   bool get _ownsJournal => _storage.ownsJournal(_journalKey, _journalOwner);
 
   late String _clientId;
@@ -174,24 +66,22 @@ class ReadStateManager {
   // pending edit generation it wrote (0: no pending edit, already synced).
   Future<Map<String, int>> _savedFollows = Future.value(const {});
   bool _saveScheduled = false;
+  bool _foldScheduled = false;
   Object? syncError;
   // Channels whose synced clear failed. Their error outlives unrelated
   // successful syncs until the clear lands or the override ends.
   final Set<String> _failedClears = {};
   // Refused reading clears and the register each reader saw: retried once
-  // after the next usable snapshot, never journaled (a restart keeps it live).
+  // after the next usable snapshot. Relay reads survive an offline restart.
   final Map<String, OverrideRegister> _refusedReadingClears = {};
-
-  Object? get _standingError {
-    _failedClears.retainAll(activeChannelOverrides);
-    return _failedClears.isEmpty
-        ? null
-        : StateError('Channel mark read cannot be synchronized');
-  }
 
   // Whether the newest snapshot read succeeded. A publish that skips its own
   // snapshot clears [syncError] only on this evidence.
   bool _lastSnapshotSucceeded = false;
+  bool _unreadable = false;
+  // Activity needs EOSE and a new snapshot, even on the first subscription.
+  // Ordinary override actions can still use a complete HTTP read.
+  bool _liveReady = false;
   // The error a failed snapshot read set: a later successful read clears
   // only this one, not a publish or capacity error.
   Object? _snapshotError;
@@ -226,6 +116,14 @@ class ReadStateManager {
   // [_followSlots] by [_followPlacement]. [_remoteFollows] is every follow
   // coordinate observed, by slot.
   final List<String> _followSlots = [];
+  // Own follow entries and edit generations last confirmed by the journal or
+  // an accepted own head. Reverts and relay follow sync read only these.
+  final Map<String, Map<String, Object?>> _savedOwnFollows = {};
+  final Map<String, int> _savedFollowEdits = {};
+  final VoidCallback? _onSavedFollowsChanged;
+  SyncedFollows _lastNotifiedSavedFollows = (all: const {}, own: const {});
+  // The relay's own copy of the choices (`/buzz/v1`), when it keeps one.
+  final RelayFollows Function() _relayFollows;
   List<Set<String>> _followPlacement = [];
   final Map<String, Map<String, Object?>> _ownFollows = {};
   // Each own slot's unknown top-level fields, carried with that slot.
@@ -288,8 +186,11 @@ class ReadStateManager {
     required SignedEventRelay? signedEventRelay,
     required bool remoteEnabled,
     required VoidCallback onChanged,
+    this.onSnapshotChanged,
+    VoidCallback? onSavedFollowsChanged,
     int Function()? now,
     bool Function()? isConnected,
+    RelayFollows Function()? relayFollows,
     required this.relayUrl,
   }) : _journalKey =
            '$pubkey:${Uri.encodeComponent(normalizeCommunityRelayUrl(relayUrl))}',
@@ -300,12 +201,16 @@ class ReadStateManager {
        _signedEventRelay = signedEventRelay,
        _remoteEnabled = remoteEnabled,
        _onChanged = onChanged,
+       _onSavedFollowsChanged = onSavedFollowsChanged,
+       _relayFollows = relayFollows ?? (() => const {}),
        _isConnected = isConnected ?? (() => true) {
     _journalOwner = _storage.claimJournal(_journalKey);
+    _pendingViewportReads = _storage.pendingViewportReads(_journalKey);
     _clientId = _storage.getOrCreateClientId(pubkey, relayUrl);
     _slotId = _storage.getOrCreateSlotId(pubkey, relayUrl);
     _slots.add(_slotId);
     _hydrateFromLocalStorage();
+    _lastNotifiedSavedFollows = savedThreadFollows;
   }
 
   /// Whether the relay refused read state for this session, so publishing
@@ -349,18 +254,40 @@ class ReadStateManager {
     String contextId,
     int unixTimestamp, {
     bool explicit = false,
+    bool fromReadingDwell = false,
+    bool fromOpen = false,
   }) {
-    if (_disposed || isOverrideContext(contextId) || unixTimestamp < 0) return;
+    if (_disposed ||
+        !_ownsJournal ||
+        isOverrideContext(contextId) ||
+        unixTimestamp < 0) {
+      return;
+    }
     final publishable = explicit || !contextId.startsWith(msgContextPrefix);
     // Decide the clear before the read passes the baseline; save both.
-    final cleared = _clearChannelOverride(contextId) == true;
+    final reading =
+        (fromOpen || fromReadingDwell) && BuzzV1ActivitySwitch.enabled;
+    final cleared =
+        _clearChannelOverride(
+          contextId,
+          reading: reading,
+          automatic: reading,
+        ) ==
+        true;
     final advanced = _advanceContext(
       contextId,
       unixTimestamp,
       publishable: publishable,
     );
     if (advanced || cleared) {
-      _persistLocalState();
+      final viewportOnly = fromReadingDwell && !explicit && !cleared;
+      if (viewportOnly) {
+        _pendingViewportReads[contextId] = max(
+          _pendingViewportReads[contextId] ?? 0,
+          unixTimestamp,
+        );
+      }
+      _persistLocalState(readsOnly: viewportOnly);
       _onChanged();
       if (publishable || cleared) _schedulePublish();
     }
@@ -369,35 +296,44 @@ class ReadStateManager {
   /// Whether the last full-state load succeeded, as override actions need.
   /// Deferred future groups leave it incomplete until they resolve.
   bool get _hasFullState =>
+      !_unreadable &&
       _lastSnapshotSucceeded &&
       _newestSettledSnapshot > _staleThrough &&
       _resolveDeferred();
 
   /// The live stream dropped: no read before its next ready is current.
-  void liveInterrupted() => _staleThrough = 1 << 62;
+  void liveInterrupted() {
+    _awaitLiveReady();
+    _invalidateSnapshot(1 << 62);
+  }
 
   /// The merged stored frontier synced overrides use, 0 if absent: the
   /// retention floor decides message reads only, never override liveness.
   int _frontierOf(String contextId) => _effectiveState[contextId] ?? 0;
 
-  Map<String, int> _publishableLocalContexts() {
-    final horizon = _now() - readStateHorizonSeconds;
-    return {
-      for (final entry in _localContexts.entries)
-        if (entry.value >= horizon) entry.key: entry.value,
-    };
-  }
-
-  /// The read-position slot plan. Override groups travel in the unread
-  /// record instead ([_planUnread]).
-  List<Map<String, int>> _planSlots() => packReadStateContexts(
-    _publishableLocalContexts(),
-    clientId: _clientId,
-    previous: _placement,
-  );
-
   void seedContextRead(String contextId, int unixTimestamp) {
     seedContextsRead({contextId: unixTimestamp});
+  }
+
+  /// Explicit message reads from one action share one save and notification.
+  /// Returns whether the manager notified its listener.
+  bool markMessagesRead(Map<String, int> messages) {
+    if (_disposed || !_ownsJournal) return false;
+    var changed = false;
+    for (final entry in messages.entries) {
+      if (_advanceContext(
+        msgContextKey(entry.key),
+        entry.value,
+        publishable: true,
+      )) {
+        changed = true;
+      }
+    }
+    if (!changed) return false;
+    _persistLocalState();
+    _onChanged();
+    _schedulePublish();
+    return true;
   }
 
   /// Advance local-only seeds together, saving and notifying once per batch.
@@ -413,11 +349,18 @@ class ReadStateManager {
     _onChanged();
   }
 
-  Future<void> flush() async {
+  Future<void> flush({bool foldViewportReads = false}) async {
     _debounceTimer?.cancel();
     _debounceTimer = null;
-    if (!_remoteEnabled || _remoteUnsupported || _disposed) return;
-    await _publish();
+    if (_disposed) return;
+    // Save locally before any network, so a slow relay can't delay it.
+    if (foldViewportReads) _foldViewportReads();
+    if (_remoteEnabled && !_remoteUnsupported) await _publish();
+    if (foldViewportReads) {
+      await _saved.onError((_, _) {});
+      _foldViewportReads(); // No-op once folded; retries a failed fold.
+    }
+    await _saved.onError((_, _) {});
   }
 
   /// Catch up after a reconnect. The session replays the live subscription
@@ -469,6 +412,9 @@ class ReadStateManager {
   void dispose({bool flushPending = true}) {
     if (_disposed) return;
     _disposed = true;
+    if (_pendingViewportReads.isNotEmpty && _ownsJournal) {
+      _persistLocalState(readsOnly: true);
+    }
 
     final hadPendingPublish = _debounceTimer != null;
     _debounceTimer?.cancel();
@@ -509,9 +455,10 @@ class ReadStateManager {
     try {
       // Snapshot transport validates completeness and fences retired sessions.
       final events = await _relaySession!.fetchReadStateSnapshot();
+      final decrypt = await _crypto.prefetch(events);
       if (_disposed || !_servesThisCommunity) return false;
-      final newest = _settleSnapshot(read, succeeded: true);
-      _mergeEvents(events);
+      final newest = _settleSnapshot(read);
+      _mergeSnapshot(read, events, decrypt);
       if (newest) _dropAbsentPeerFollows(heads, _capacitySnapshot = events);
       _followsLoaded = true;
       _applySeedBaseline();
@@ -537,7 +484,7 @@ class ReadStateManager {
       _onChanged();
       return true;
     } catch (error) {
-      if (_settleSnapshot(read, succeeded: false)) {
+      if (_settleSnapshot(read, error: error)) {
         syncError = error;
         _snapshotError = error;
       }
@@ -550,29 +497,40 @@ class ReadStateManager {
 
   /// Records snapshot read [read]'s outcome unless a newer read already
   /// settled. Returns whether it was recorded.
-  bool _settleSnapshot(int read, {required bool succeeded}) {
+  bool _settleSnapshot(int read, {Object? error}) {
     if (read < _newestSettledSnapshot) return false;
+    final wasCurrent = snapshotRead;
     _newestSettledSnapshot = read;
-    _lastSnapshotSucceeded = succeeded;
+    _lastSnapshotSucceeded = error == null;
+    // A queued flush may start its next read before publication notifies.
+    if (wasCurrent && !snapshotRead && !_disposed) onSnapshotChanged?.call();
     return true;
   }
 
-  void _mergeEvents(List<NostrEvent> events) {
-    if (!_servesThisCommunity) return;
+  bool _mergeEvents(List<NostrEvent> events, {ReadStateDecrypt? decrypt}) {
+    var bad = false;
+    if (!_servesThisCommunity) return bad;
+    decrypt ??= _crypto.decrypt;
+    var mergedFollow = false;
     for (final event in events) {
-      if (event.pubkey.toLowerCase() == pubkey.toLowerCase()) {
+      final mine = event.pubkey.toLowerCase() == pubkey.toLowerCase();
+      if (mine) {
         if (threadFollowsSlotOf(event) case final slot?) {
-          _mergeFollowEvent(event, slot);
+          _mergeFollowEvent(event, slot, decrypt);
+          mergedFollow = true;
           continue;
         }
       }
       final decoded = decodeReadStateEvent(
         event,
         pubkey: pubkey,
-        decrypt: _crypto.decrypt,
+        decrypt: decrypt,
         blobMemo: _crypto.memoBlob,
       );
-      if (decoded == null) continue;
+      if (decoded == null) {
+        if (mine && _isRecord(event)) bad = true;
+        continue;
+      }
       if (_isPlausibleCreatedAt(event.createdAt)) {
         _maxFetchedCreatedAt = max(_maxFetchedCreatedAt, event.createdAt);
       }
@@ -622,6 +580,8 @@ class ReadStateManager {
         }
       }
     }
+    if (mergedFollow) _noteSavedFollowsChanged();
+    return bad;
   }
 
   /// Whether the live subscription is open on the session's current build.
@@ -637,6 +597,7 @@ class ReadStateManager {
       void Function() unsub;
       Object owner;
       do {
+        _awaitLiveReady();
         owner = _relaySession!.liveSubscriptionOwner;
         unsub = await _subscribeLive();
         if (_disposed) {
@@ -649,6 +610,7 @@ class ReadStateManager {
       debugPrint('[ReadStateManager] live subscription established');
       return true;
     } catch (e) {
+      _awaitLiveReady();
       debugPrint('[ReadStateManager] live subscription FAILED: $e');
       return false;
     }
@@ -674,11 +636,15 @@ class ReadStateManager {
         onStatusChanged: (status) {
           if (_disposed) return;
           if (status != RelaySubscriptionStatus.ready) return liveInterrupted();
-          _staleThrough = _snapshotsStarted;
+          _invalidateSnapshot(_snapshotsStarted);
+          _liveReady = true;
           unawaited(_requestSync());
         },
         // The session dropped it, so the next reconnect opens a new one.
-        onClosed: (_) => _unsubscribeLive = null,
+        onClosed: (_) {
+          _unsubscribeLive = null;
+          _awaitLiveReady();
+        },
         // A peer's mark can carry an older created_at (its clock, or a
         // publish that waited), and a since bound would drop it live.
         resumeSince: false,
@@ -687,7 +653,10 @@ class ReadStateManager {
   void _handleIncomingEvent(NostrEvent event) {
     if (_disposed || !_servesThisCommunity) return;
     if (!isAuthenticReadStateEvent(event, viewer: pubkey)) return;
-    _mergeEvents([event]);
+    if (_mergeEvents([event])) {
+      _invalidateSnapshot(max(_staleThrough, _snapshotsStarted));
+      _unreadable = true;
+    }
     _persistLocalState();
     _onChanged();
     // A merged peer group can change this device's canonical primary.
@@ -770,7 +739,7 @@ class ReadStateManager {
   }) async {
     try {
       if (!_servesThisCommunity || !_ownsJournal) return;
-      await _persistLocalState();
+      await _persistLocalState(readsOnly: true);
       // The snapshot below is the whole read state (megabytes on a busy
       // account), so skip it when there is nothing to send. Each resume
       // schedules a publish after its re-sync whether or not anything changed.
@@ -797,16 +766,28 @@ class ReadStateManager {
         final read = ++_snapshotsStarted;
         final heads = Map.of(_followHeads);
         final List<NostrEvent> events;
+        final ReadStateDecrypt decrypt;
         try {
           events = await _relaySession.fetchReadStateSnapshot();
+          decrypt = await _crypto.prefetch(events);
         } catch (error) {
           // Retry on the same backoff as a failed sync; the retry re-syncs
           // and publishes the journaled marks.
-          if (_settleSnapshot(read, succeeded: false)) _snapshotError = error;
+          if (_settleSnapshot(read, error: error)) _snapshotError = error;
           _retrySnapshotUnlessPermanent(error);
           rethrow;
         }
-        final newest = _settleSnapshot(read, succeeded: true);
+        final merges =
+            _servesThisCommunity &&
+            _ownsJournal &&
+            (!_disposed || allowDisposed);
+        // A snapshot this manager won't merge, or one from a connection
+        // that has since changed, is thrown away undecoded, so it settles
+        // nothing: the gate keeps the verdict of the last snapshot that was
+        // merged, or failed.
+        if (!merges) return;
+        checkConnection?.call();
+        final newest = _settleSnapshot(read);
         if (newest) {
           // This read was the retry the backoff timer was waiting to make.
           _snapshotRetryAttempt = 0;
@@ -815,14 +796,8 @@ class ReadStateManager {
           if (identical(syncError, _snapshotError)) syncError = null;
           _snapshotError = null;
         }
-        if (!_servesThisCommunity ||
-            !_ownsJournal ||
-            (_disposed && !allowDisposed)) {
-          return;
-        }
-        checkConnection?.call();
         snapshot = events;
-        _mergeEvents(events);
+        _mergeSnapshot(read, events, decrypt);
         if (newest) _dropAbsentPeerFollows(heads, _capacitySnapshot = events);
         _followsLoaded = recovered = true;
         _applySeedBaseline();
@@ -842,7 +817,7 @@ class ReadStateManager {
               decodeReadStateEvent(
                     event,
                     pubkey: pubkey,
-                    decrypt: _crypto.decrypt,
+                    decrypt: decrypt,
                     blobMemo: _crypto.memoBlob,
                   ) ==
                   null,
@@ -865,7 +840,7 @@ class ReadStateManager {
               decodeReadStateEvent(
                     event,
                     pubkey: pubkey,
-                    decrypt: _crypto.decrypt,
+                    decrypt: decrypt,
                     blobMemo: _crypto.memoBlob,
                   ) ==
                   null,

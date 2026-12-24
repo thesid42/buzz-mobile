@@ -1,8 +1,10 @@
+import 'package:buzz/shared/theme/expressive.dart';
 import 'dart:math' as math;
 import 'dart:ui' show SemanticsRole;
 
 import 'package:flutter/material.dart';
 
+import '../theme/buzz_icons.dart';
 import '../theme/theme.dart';
 
 /// How app popovers enter: a quick fade while scaling up from slightly small.
@@ -15,8 +17,7 @@ const _popoverExitDuration = Duration(milliseconds: 110);
 const appPopoverElevation = 8.0;
 
 /// Returns the translucent surface color shared by app popovers.
-Color appPopoverColor(BuildContext context) =>
-    context.colors.surface.withValues(alpha: 0.98);
+Color appPopoverColor(BuildContext context) => context.buzz.surfacePopover;
 
 /// Returns the shadow color shared by app popovers.
 Color appPopoverShadowColor(BuildContext context) =>
@@ -24,10 +25,121 @@ Color appPopoverShadowColor(BuildContext context) =>
 
 /// Returns the grouped-container shape and shared popover hairline.
 RoundedRectangleBorder appPopoverShape(BuildContext context) =>
-    RoundedRectangleBorder(
-      borderRadius: BorderRadius.circular(Radii.popover),
-      side: BorderSide(color: Colors.black.withValues(alpha: 0.04), width: 1),
+    expressiveAndroid
+    ? expressiveMenuShape
+    : RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(Radii.popover),
+        side: BorderSide(color: context.buzz.borderStandard),
+      );
+
+/// Space between a menu's edge and its rows, equal on every side so a
+/// selected row's fill sits evenly inside the menu.
+const double appMenuInset = Grid.half;
+
+/// One menu row: an optional leading mark, a label, an optional trailing
+/// mark such as a checkmark, and a fill when [selected]. Its corners follow
+/// the menu's, inset by
+/// [appMenuInset]. Show rows with [showAnchoredPopoverContent] and a
+/// `menuPadding` of that inset.
+class AppMenuRow extends StatelessWidget {
+  const AppMenuRow({
+    required this.label,
+    required this.onTap,
+    this.leading,
+    this.trailing,
+    this.selected = false,
+    this.useSelectionCheckmark = false,
+    super.key,
+  });
+
+  final String label;
+  final Widget? leading;
+  final Widget? trailing;
+  final bool selected;
+
+  /// Mark the current choice at the trailing edge instead of filling the row.
+  final bool useSelectionCheckmark;
+
+  final VoidCallback onTap;
+
+  static const _radius = BorderRadius.all(
+    Radius.circular(Radii.popover - appMenuInset),
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    // Ink paints the selected fill beneath the press and focus highlight.
+    final row = Ink(
+      decoration: BoxDecoration(
+        color: selected && !useSelectionCheckmark
+            ? context.buzz.affordanceFloatingSelected
+            : null,
+        borderRadius: _radius,
+      ),
+      // At least a touch target tall, growing with large text.
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: Grid.xl),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: Grid.twelve,
+            vertical: Grid.half,
+          ),
+          child: IconTheme.merge(
+            data: IconThemeData(
+              size: Grid.inventoryIconSize,
+              color: context.colors.onSurface,
+            ),
+            child: Row(
+              children: [
+                if (leading != null) ...[
+                  leading!,
+                  const SizedBox(width: Grid.twelve),
+                ],
+                // The label wraps rather than hiding text at large sizes.
+                Expanded(
+                  child: Text(
+                    label,
+                    style:
+                        (expressiveAndroid
+                                ? context.textTheme.bodyLarge
+                                : context.textTheme.labelLarge)
+                            ?.copyWith(color: context.colors.onSurface),
+                  ),
+                ),
+                if (trailing != null) ...[
+                  const SizedBox(width: Grid.twelve),
+                  trailing!,
+                ],
+                if (selected && useSelectionCheckmark) ...[
+                  const SizedBox(width: Grid.twelve),
+                  const Icon(BuzzIcons.check),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
     );
+    // Reads as a menu item, as Material's PopupMenuItem does, and says
+    // which row is current.
+    return MergeSemantics(
+      child: Semantics(
+        role: SemanticsRole.menuItem,
+        enabled: true,
+        button: true,
+        selected: selected,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: _radius,
+          // A quiet rounded fill while pressed, no ripple.
+          splashFactory: NoSplash.splashFactory,
+          highlightColor: context.buzz.affordanceFloatingHover,
+          child: row,
+        ),
+      ),
+    );
+  }
+}
 
 /// The horizontal edge a popover aligns to on its triggering control.
 enum AnchoredPopoverAlignment {
@@ -53,7 +165,7 @@ Future<T?> showAnchoredPopover<T>({
   double elevation = appPopoverElevation,
   Color? shadowColor,
   Offset offset = Offset.zero,
-  EdgeInsetsGeometry menuPadding = EdgeInsets.zero,
+  EdgeInsetsGeometry menuPadding = const EdgeInsets.all(appMenuInset),
   Clip clipBehavior = Clip.antiAlias,
   Key? surfaceKey,
 }) => showAnchoredPopoverContent<T>(
@@ -73,6 +185,7 @@ Future<T?> showAnchoredPopover<T>({
 
 Future<T?> showAnchoredPopoverContent<T>({
   required BuildContext context,
+  double startScale = appPopoverStartScale,
   required List<Widget> items,
   required double width,
   required AnchoredPopoverAlignment alignment,
@@ -101,6 +214,7 @@ Future<T?> showAnchoredPopoverContent<T>({
   final mediaQuery = MediaQuery.of(context);
 
   final route = _AnchoredPopoverRoute<T>(
+    startScale: startScale,
     position: RelativeRect.fromRect(triggerRect, overlayRect),
     items: items,
     width: width,
@@ -108,7 +222,9 @@ Future<T?> showAnchoredPopoverContent<T>({
     offset: offset,
     color: color ?? appPopoverColor(context),
     shape: shape ?? appPopoverShape(context),
-    elevation: elevation,
+    elevation: expressiveAndroid && elevation == appPopoverElevation
+        ? 3
+        : elevation,
     shadowColor: shadowColor ?? appPopoverShadowColor(context),
     menuPadding: menuPadding,
     clipBehavior: clipBehavior,
@@ -127,6 +243,7 @@ Future<T?> showAnchoredPopoverContent<T>({
 }
 
 class _AnchoredPopoverRoute<T> extends PopupRoute<T> {
+  final double startScale;
   final RelativeRect position;
   final List<Widget> items;
   final double width;
@@ -144,6 +261,7 @@ class _AnchoredPopoverRoute<T> extends PopupRoute<T> {
   final String _barrierLabel;
 
   _AnchoredPopoverRoute({
+    required this.startScale,
     required this.position,
     required this.items,
     required this.width,
@@ -188,7 +306,7 @@ class _AnchoredPopoverRoute<T> extends PopupRoute<T> {
       CurveTween(curve: appPopoverEnterCurve),
     );
     final scaleAnimation = Tween<double>(
-      begin: appPopoverStartScale,
+      begin: startScale,
       end: 1,
     ).animate(curvedAnimation);
     final transformOrigin = switch (alignment) {

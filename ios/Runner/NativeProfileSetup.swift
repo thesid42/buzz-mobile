@@ -16,7 +16,6 @@ final class NativeProfileSetupCoordinator: NSObject, UIAdaptivePresentationContr
   private var editorRequested = false
   private var editorReady = false
   private var editorCanDone = false
-  private var editorBusy = false
   private var avatarDraft: [String: Any]?
   private let scheduleEditorWatchdog: (@escaping () -> Void) -> Void
   private let startEditorEngine: (FlutterEngine) -> Bool
@@ -62,8 +61,6 @@ final class NativeProfileSetupCoordinator: NSObject, UIAdaptivePresentationContr
       }
       controller.prepareAvatar = { [weak self, weak controller] in
         guard let self, let controller else { return }
-        // Animated mode acquires the camera, so only prepare passive modes.
-        guard self.avatarDraft?["type"] as? String != "animated" else { return }
         self.openAvatar(from: controller, args: args, session: session, preparing: true)
       }
       controller.closeAvatar = { [weak self, weak controller] in
@@ -107,7 +104,7 @@ final class NativeProfileSetupCoordinator: NSObject, UIAdaptivePresentationContr
       editorRequested = true
       controller.setEditorVisible(true)
       controller.navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Done", primaryAction: UIAction { [weak self] _ in self?.avatarChannel?.invokeMethod("done", arguments: nil) })
-      controller.navigationItem.rightBarButtonItem?.isEnabled = editorCanDone && !editorBusy
+      controller.navigationItem.rightBarButtonItem?.isEnabled = editorCanDone
     }
     if avatarEngine != nil {
       if !preparing && editorReady { revealEditor(controller) }
@@ -138,13 +135,11 @@ final class NativeProfileSetupCoordinator: NSObject, UIAdaptivePresentationContr
       if call.method == "controls", let state = call.arguments as? [String: Any] {
         guard !finishing else { result(nil); return }
         self.editorCanDone = state["canDone"] as? Bool ?? false
-        self.editorBusy = state["busy"] as? Bool ?? false
         let fullScreen = state["fullScreen"] as? Bool == true
         navigation.setNavigationBarHidden(fullScreen, animated: false)
         navigation.view.layoutIfNeeded()
         self.avatarController?.view.frame = fullScreen ? controller.view.bounds : controller.editorFrame
-        controller.navigationItem.rightBarButtonItem?.isEnabled = self.editorCanDone && !self.editorBusy
-        controller.navigationItem.leftBarButtonItem?.isEnabled = !self.editorBusy
+        controller.navigationItem.rightBarButtonItem?.isEnabled = self.editorCanDone
         result(nil); return
       }
       if call.method == "initial" { result(["dark": controller.appearance["dark"] ?? false, "draft": self.avatarDraft ?? [:], "previewRect": ["x": avatarFrame.minX, "y": avatarFrame.minY, "width": avatarFrame.width, "height": avatarFrame.height]]); return }
@@ -181,7 +176,7 @@ final class NativeProfileSetupCoordinator: NSObject, UIAdaptivePresentationContr
     configureEditorEngine(engine)
     let messenger = engine.binaryMessenger
     engine.registrar(forPlugin: "BuzzNavigationGlassButton")?.register(NavigationGlassButtonFactory(messenger: messenger), withId: "buzz/navigation_glass")
-    engine.registrar(forPlugin: "BuzzNativeSegmentedControl")?.register(NativeSegmentedControlFactory(messenger: messenger), withId: "buzz/native_segmented_control")
+    engine.registrar(forPlugin: "BuzzNavigationGlassGroup")?.register(NavigationGlassGroupFactory(messenger: messenger), withId: "buzz/navigation_glass_group")
     let editor = FlutterViewController(engine: engine, nibName: nil, bundle: nil)
     avatarController = editor
     engine.registrar(forPlugin: "BuzzToastLayer")?.register(ToastLayerFactory(), withId: "buzz/toast_layer")
@@ -223,7 +218,7 @@ final class NativeProfileSetupCoordinator: NSObject, UIAdaptivePresentationContr
 
   /// Both failed startup and normal editor return must leave a retryable sheet.
   private func restoreProfilePage(_ controller: NativeProfileSetupController?) {
-    editorRequested = false; editorReady = false; editorCanDone = false; editorBusy = false
+    editorRequested = false; editorReady = false; editorCanDone = false
     navigation?.setNavigationBarHidden(false, animated: false)
     controller?.navigationItem.rightBarButtonItem = nil
     avatarChannel?.setMethodCallHandler(nil); avatarChannel = nil
@@ -247,7 +242,7 @@ final class NativeProfileSetupCoordinator: NSObject, UIAdaptivePresentationContr
     navigation?.dismiss(animated: !UIAccessibility.isReduceMotionEnabled) { [weak self] in self?.complete(action) }
   }
   private func complete(_ action: String) {
-    editorRequested = false; editorReady = false; editorCanDone = false; editorBusy = false
+    editorRequested = false; editorReady = false; editorCanDone = false
     navigation?.setNavigationBarHidden(false, animated: false)
     disabledSheetPans.forEach { $0.isEnabled = true }; disabledSheetPans.removeAll()
     let result = pending; pending = nil; navigation = nil; session = nil
@@ -342,7 +337,7 @@ private final class NativeProfileSetupController: UIViewController, UITextFieldD
     let stack = UIStackView(); stack.axis = .vertical; stack.spacing = 16; stack.translatesAutoresizingMaskIntoConstraints = false
     let scroll = UIScrollView(); scroll.translatesAutoresizingMaskIntoConstraints = false
     NavigationTopEdge.configure(scroll, item: navigationItem)
-    if #available(iOS 15.0, *) { setContentScrollView(scroll) }
+    setContentScrollView(scroll)
     view.addSubview(scroll); scroll.addSubview(stack)
     // Content keeps its original keyboard-aware height while the scroll view
     // extends beneath navigation for the system soft edge.
@@ -523,7 +518,7 @@ private final class NativeProfileSetupController: UIViewController, UITextFieldD
     skip.accessibilityElementsHidden = visible
     notNow.accessibilityElementsHidden = visible
     let motion = visible && !UIAccessibility.isReduceMotionEnabled
-    // Clear the heading quickly before the segmented control replaces it.
+    // Clear the heading quickly before the editor replaces it.
     UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : (visible ? 0.06 : 0.2), delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
       self.heading.alpha = visible ? 0 : 1
       self.explanationRow.alpha = visible ? 0 : 1
@@ -582,7 +577,7 @@ private final class NativeProfileSetupController: UIViewController, UITextFieldD
   private func avatarPreview(image: UIImage) -> UIImage {
     UIGraphicsImageRenderer(size: CGSize(width: avatarSize, height: avatarSize)).image { renderer in
       renderer.cgContext.saveGState()
-      avatarBadgePath().addClip()
+      avatarBadgePath(avatarSize: avatarSize).addClip()
       let scale = max(avatarSize / image.size.width, avatarSize / image.size.height)
       let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
       image.draw(in: CGRect(x: (avatarSize - size.width) / 2, y: (avatarSize - size.height) / 2, width: size.width, height: size.height))
@@ -596,38 +591,6 @@ private final class NativeProfileSetupController: UIViewController, UITextFieldD
         .withTintColor(color("onPrimaryArgb", fallback: .systemBackground), renderingMode: .alwaysOriginal)
         .draw(in: badge.insetBy(dx: diameter * 0.26, dy: diameter * 0.26))
     }.withRenderingMode(.alwaysOriginal)
-  }
-
-  /// Port of shared/widgets/masked_avatar_badge.dart, including its rounded joiners.
-  private func avatarBadgePath() -> UIBezierPath {
-    let radius = avatarSize / 2, cutoutRadius = avatarSize * 30 / 192
-    let center = CGPoint(x: radius, y: radius)
-    let cutout = CGPoint(x: avatarSize * 165 / 192, y: avatarSize * 165 / 192)
-    let distance = hypot(cutout.x - center.x, cutout.y - center.y)
-    let midpointDistance = (radius * radius - cutoutRadius * cutoutRadius + distance * distance) / (2 * distance)
-    let halfChord = sqrt(max(0, radius * radius - midpointDistance * midpointDistance))
-    let unit = (cutout.x - center.x) / distance
-    let upper = CGPoint(x: center.x + unit * (midpointDistance + halfChord), y: center.y + unit * (midpointDistance - halfChord))
-    let lower = CGPoint(x: upper.y, y: upper.x)
-    let rounding = min(0.38, max(0.22, 5.5 / cutoutRadius))
-    let au = atan2(upper.y - center.y, upper.x - center.x) - 0.075
-    let al = atan2(lower.y - center.y, lower.x - center.x) + 0.075
-    let cu = atan2(upper.y - cutout.y, upper.x - cutout.x) - rounding
-    let cl = atan2(lower.y - cutout.y, lower.x - cutout.x) + rounding
-    func point(_ c: CGPoint, _ r: CGFloat, _ a: CGFloat) -> CGPoint { CGPoint(x: c.x + r * cos(a), y: c.y + r * sin(a)) }
-    func tangent(_ p: CGPoint, _ a: CGFloat, _ length: CGFloat) -> CGPoint { CGPoint(x: p.x - sin(a) * length, y: p.y + cos(a) * length) }
-    let aUpper = point(center, radius, au), aLower = point(center, radius, al)
-    let cUpper = point(cutout, cutoutRadius, cu), cLower = point(cutout, cutoutRadius, cl)
-    let uh = min(cutoutRadius * 0.14, hypot(cUpper.x - aUpper.x, cUpper.y - aUpper.y) * 0.42)
-    let lh = min(cutoutRadius * 0.14, hypot(cLower.x - aLower.x, cLower.y - aLower.y) * 0.42)
-    let path = UIBezierPath()
-    path.move(to: cUpper)
-    path.addCurve(to: aUpper, controlPoint1: tangent(cUpper, cu, uh), controlPoint2: tangent(aUpper, au, uh))
-    path.addArc(withCenter: center, radius: radius, startAngle: au, endAngle: al, clockwise: false)
-    path.addCurve(to: cLower, controlPoint1: tangent(aLower, al, -lh), controlPoint2: tangent(cLower, cl, -lh))
-    path.addArc(withCenter: cutout, radius: cutoutRadius, startAngle: cl, endAngle: cu, clockwise: true)
-    path.close()
-    return path
   }
 
   // Tabler pencil's 24-point outline. Native-only font glyphs can be removed
@@ -682,4 +645,37 @@ private final class NativeProfileSetupController: UIViewController, UITextFieldD
       self.name.isEnabled = true; self.controls.forEach { $0.isEnabled = true }; self.updateName(); self.navigationController?.isModalInPresentation = false; self.navigationItem.rightBarButtonItem?.isEnabled = true; self.navigationItem.leftBarButtonItem?.isEnabled = true; self.submit.configuration?.showsActivityIndicator = false
     }
   }
+}
+
+/// Shared by profile setup and the account menu, including the rounded joins.
+func avatarBadgePath(avatarSize: CGFloat, badgeCenter: CGFloat? = nil, gapRadius: CGFloat? = nil) -> UIBezierPath {
+  let radius = avatarSize / 2, cutoutRadius = gapRadius ?? (avatarSize * 30 / 192)
+  let center = CGPoint(x: radius, y: radius)
+  let offset = badgeCenter ?? (avatarSize * 165 / 192)
+  let cutout = CGPoint(x: offset, y: offset)
+  let distance = hypot(cutout.x - center.x, cutout.y - center.y)
+  let midpointDistance = (radius * radius - cutoutRadius * cutoutRadius + distance * distance) / (2 * distance)
+  let halfChord = sqrt(max(0, radius * radius - midpointDistance * midpointDistance))
+  let unit = (cutout.x - center.x) / distance
+  let upper = CGPoint(x: center.x + unit * (midpointDistance + halfChord), y: center.y + unit * (midpointDistance - halfChord))
+  let lower = CGPoint(x: upper.y, y: upper.x)
+  let rounding = min(0.38, max(0.22, 5.5 / cutoutRadius))
+  let au = atan2(upper.y - center.y, upper.x - center.x) - 0.075
+  let al = atan2(lower.y - center.y, lower.x - center.x) + 0.075
+  let cu = atan2(upper.y - cutout.y, upper.x - cutout.x) - rounding
+  let cl = atan2(lower.y - cutout.y, lower.x - cutout.x) + rounding
+  func point(_ c: CGPoint, _ r: CGFloat, _ a: CGFloat) -> CGPoint { CGPoint(x: c.x + r * cos(a), y: c.y + r * sin(a)) }
+  func tangent(_ p: CGPoint, _ a: CGFloat, _ length: CGFloat) -> CGPoint { CGPoint(x: p.x - sin(a) * length, y: p.y + cos(a) * length) }
+  let aUpper = point(center, radius, au), aLower = point(center, radius, al)
+  let cUpper = point(cutout, cutoutRadius, cu), cLower = point(cutout, cutoutRadius, cl)
+  let uh = min(cutoutRadius * 0.14, hypot(cUpper.x - aUpper.x, cUpper.y - aUpper.y) * 0.42)
+  let lh = min(cutoutRadius * 0.14, hypot(cLower.x - aLower.x, cLower.y - aLower.y) * 0.42)
+  let path = UIBezierPath()
+  path.move(to: cUpper)
+  path.addCurve(to: aUpper, controlPoint1: tangent(cUpper, cu, uh), controlPoint2: tangent(aUpper, au, uh))
+  path.addArc(withCenter: center, radius: radius, startAngle: au, endAngle: al, clockwise: false)
+  path.addCurve(to: cLower, controlPoint1: tangent(aLower, al, -lh), controlPoint2: tangent(cLower, cl, -lh))
+  path.addArc(withCenter: cutout, radius: cutoutRadius, startAngle: cl, endAngle: cu, clockwise: true)
+  path.close()
+  return path
 }

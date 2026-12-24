@@ -8,6 +8,17 @@ class SceneDelegate: FlutterSceneDelegate {
     willConnectTo session: UISceneSession,
     options connectionOptions: UIScene.ConnectionOptions
   ) {
+    guard let windowScene = scene as? UIWindowScene,
+      let appDelegate = UIApplication.shared.delegate as? AppDelegate
+    else {
+      preconditionFailure("Buzz expects one window scene and its AppDelegate.")
+    }
+    let window = UIWindow(windowScene: windowScene)
+    let root = BuzzRootController(surface: appDelegate.makeFlutterViewController())
+    window.rootViewController = root
+    self.window = window
+    window.makeKeyAndVisible()
+
     super.scene(scene, willConnectTo: session, options: connectionOptions)
 
     // app_links 6 uses UIApplicationDelegate callbacks. With UIScene, launch
@@ -25,6 +36,15 @@ class SceneDelegate: FlutterSceneDelegate {
     if let item = connectionOptions.shortcutItem {
       HomeScreenShortcuts.shared.handle(item)
     }
+  }
+
+  override func sceneDidDisconnect(_ scene: UIScene) {
+    super.sceneDidDisconnect(scene)
+    // iOS may connect a new scene later in this process. Like a scene that
+    // made its own engine, this one's engine goes with it, and the next
+    // scene, or background work that comes first, starts a fresh one.
+    window = nil
+    (UIApplication.shared.delegate as? AppDelegate)?.discardEngine()
   }
 
   override func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
@@ -47,8 +67,47 @@ class SceneDelegate: FlutterSceneDelegate {
   }
 }
 
+/// A stable presenter for the scene. The engine's view can move directly
+/// between two visible containers without replacing the window's root.
+final class BuzzRootController: UIViewController {
+  let surface: BuzzFlutterViewController
+  var presentingProfile = false
+  override var shouldAutomaticallyForwardAppearanceMethods: Bool { !presentingProfile }
+  override var childForStatusBarHidden: UIViewController? { surface }
+  override var childForStatusBarStyle: UIViewController? { surface }
+
+  init(surface: BuzzFlutterViewController) {
+    self.surface = surface
+    super.init(nibName: nil, bundle: nil)
+  }
+  required init?(coder: NSCoder) { fatalError() }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    attachSurface(to: self)
+  }
+
+  func attachSurface(to destination: UIViewController, below cover: UIView? = nil) {
+    guard surface.parent !== destination else { return }
+    if surface.parent != nil {
+      surface.willMove(toParent: nil)
+      surface.view.removeFromSuperview()
+      surface.removeFromParent()
+    }
+    destination.addChild(surface)
+    if let cover {
+      destination.view.insertSubview(surface.view, belowSubview: cover)
+    } else {
+      destination.view.addSubview(surface.view)
+    }
+    surface.view.frame = destination.view.bounds
+    surface.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    surface.didMove(toParent: destination)
+    destination.view.setNeedsLayout()
+  }
+}
+
 /// Owns scanner visibility without replacing Flutter's normal status-bar policy.
-@objc(BuzzFlutterViewController)
 class BuzzFlutterViewController: FlutterViewController {
   private var scannerHidesStatusBar = false
 

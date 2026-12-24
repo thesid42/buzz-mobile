@@ -43,7 +43,12 @@ class BuilderlabAccount {
     required this.expiresAt,
     this.email,
     this.needsAccountSetup = false,
+    this.buzzEnabled,
   });
+
+  /// Evidence from the last session check, never an authorization decision.
+  /// Older responses may omit the list.
+  final bool? buzzEnabled;
   final bool needsAccountSetup;
   final String subject;
   final String? email;
@@ -111,6 +116,16 @@ class BuilderlabAccountClient {
   /// unexpected status such as `http302`. Safe to show; callers clear it.
   String? lastUnavailableCause;
 
+  // A late assertion from a previous login cannot replace this session's key.
+  final _assertedKeys = Expando<String>();
+
+  String? assertedPubkeyFor(BuilderlabAccount? session) =>
+      session == null ? null : _assertedKeys[session];
+
+  void clearAssertedPubkey(BuilderlabAccount? session) {
+    if (session != null) _assertedKeys[session] = null;
+  }
+
   /// Runs [operation], giving it the clock hint of the last refusal (403) that
   /// its own requests to any account client received: how many minutes the
   /// local clock looked off from the server's `Date` when its headers arrived,
@@ -119,11 +134,8 @@ class BuilderlabAccountClient {
   static Future<T> observingRefusals<T>(
     Future<T> Function(int? Function() clockHint) operation,
   ) {
-    final evidence = _RefusalEvidence();
-    return runZoned(
-      () => operation(() => evidence.clockHint),
-      zoneValues: {_RefusalEvidence: evidence},
-    );
+    final evidence = RefusalEvidence();
+    return evidence.observe(() => operation(() => evidence.clockHint));
   }
 
   // The local wall clock, compared with a refusal's `Date`.
@@ -175,6 +187,11 @@ class BuilderlabAccountClient {
   // Advances at each sign-out, so a request already in flight cannot adopt or
   // save a session afterwards.
   int _sessionEpoch = 0;
+  // Advances whenever a rejected session is cleared. Only a restore checks it:
+  // a request running outside the queue can clear the session while a restore
+  // is verifying it, and the restore must not adopt it back. Unlike
+  // [_sessionEpoch], it does not fence a sign-in already in flight.
+  int _rejections = 0;
 
   /// How long after sign-out [pushStopAssertion] can still issue.
   static const pushStopWindow = Duration(minutes: 10);
@@ -190,6 +207,17 @@ class BuilderlabAccountClient {
   /// Consumers can retry work refused before reauthentication or account setup.
   ValueListenable<int> get sessionChanges => _sessionGeneration;
   final _sessionGeneration = ValueNotifier<int>(0);
+
+  /// A cold restore reveals the saved login that pending relay calls belong
+  /// to. Only replacing that login or clearing it invalidates those calls.
+  int get relayLogin => _relayLogin;
+  int _relayLogin = 0;
+
+  // A socket may reconnect after the first sign-in or a same-member refresh.
+  // A sign-out breaks continuity even if that member signs back in.
+  int _reconnectFrom = 0;
+  bool canReconnectSince(int login) =>
+      login >= _reconnectFrom && login < _relayLogin && _account != null;
 
   /// Runs operations one at a time in call order, so a callback exchange that
   /// arrives during startup restore waits instead of failing.
@@ -223,8 +251,8 @@ class BuilderlabAccountClient {
   Future<BuilderlabAccount?> _restore() => _serial(() async {
     // Read behind any sign-out still clearing, so this never adopts the
     // session it is deleting.
-    final (epoch, record) = await _storageQueue.run(
-      () async => (_sessionEpoch, await _readRecord()),
+    final (epoch, rejections, record) = await _storageQueue.run(
+      () async => (_sessionEpoch, _rejections, await _readRecord()),
     );
     if (record == null) {
       // Retries a removal that failed after an earlier sign-out.
@@ -235,6 +263,13 @@ class BuilderlabAccountClient {
       final verified = await _verify(record.credential);
       // Signed out while the check was pending.
       if (epoch != _sessionEpoch) return null;
+      if (rejections != _rejections) {
+        // The session was rejected while the check was pending. Waits for
+        // that clear and retries it if it failed, so a signed-out answer
+        // never leaves the rejected session behind.
+        await _clearSince(epoch, credential: record.credential);
+        return null;
+      }
       if (verified.subject != record.subject) {
         throw AccountFailure.invalidResponse;
       }
@@ -356,6 +391,12 @@ class BuilderlabAccountClient {
         reauthenticated ||
         _credential != credential ||
         _account?.needsAccountSetup != verified.needsAccountSetup;
+    if (reauthenticated || (_credential != null && _credential != credential)) {
+      _relayLogin++;
+      if (_account != null && _account!.subject != verified.subject) {
+        _reconnectFrom = _relayLogin;
+      }
+    }
     _credential = credential;
     // Assigned before notifying, so subject listeners see the new account.
     _account = verified;
@@ -407,6 +448,11 @@ class BuilderlabAccountClient {
       email: result['email'] is String ? result['email'] as String : null,
       expiresAt: parsed,
       needsAccountSetup: needsSetup,
+      buzzEnabled: switch (result['enabled_products']) {
+        final List products when products.every((item) => item is String) =>
+          products.contains('BUILDERLAB_PRODUCT_BUZZ'),
+        _ => null,
+      },
     );
   }
 
@@ -415,8 +461,12 @@ class BuilderlabAccountClient {
   ///
   /// [signer] is the key a community is asking for, when that may not be the
   /// active member's: a bad reply is then reported only while reports name it.
-  Future<Map<String, dynamic>> currentIdentity({String? signer}) =>
-      post('/v1/buzz/nostr-identities/current', {}, signer: signer);
+  Future<Map<String, dynamic>> currentIdentity({String? signer}) => _post(
+    '/v1/buzz/nostr-identities/current',
+    {},
+    expectedLogin: relayLogin,
+    signer: signer,
+  );
 
   /// Saves a successfully admitted destination to the same account, even if
   /// another session operation was queued before this request runs.
@@ -424,9 +474,12 @@ class BuilderlabAccountClient {
     String relay, {
     required String expectedSubject,
   }) async {
-    final result = await _post('/v1/buzz/known-communities/add', {
-      'community_url': relay,
-    }, expectedSubject: expectedSubject);
+    final result = await _post(
+      '/v1/buzz/known-communities/add',
+      {'community_url': relay},
+      expectedLogin: null,
+      expectedSubject: expectedSubject,
+    );
     if (result['error'] != null) throw AccountFailure.rejected;
   }
 
@@ -453,11 +506,18 @@ class BuilderlabAccountClient {
     Map<String, dynamic> body, {
     String? expectedSubject,
     String? signer,
-  }) => _post(path, body, expectedSubject: expectedSubject, signer: signer);
+  }) => _post(
+    path,
+    body,
+    expectedLogin: null,
+    expectedSubject: expectedSubject,
+    signer: signer,
+  );
 
   Future<Map<String, dynamic>> _post(
     String path,
     Map<String, dynamic> body, {
+    required int? expectedLogin,
     String? signingKey,
     String? signer,
     String? expectedSubject,
@@ -470,18 +530,26 @@ class BuilderlabAccountClient {
         'not an allowed Builderlab route',
       );
     }
+    // Only the session snapshot waits in the queue. The request itself runs
+    // outside it, so a slow call (an agent listing) never delays a relay's
+    // sign-in assertion queued behind it.
     return _serial(() async {
-      final epoch = _sessionEpoch;
       final credential = _credential;
       if (credential == null) throw AccountFailure.signedOut;
+      // A restore can replace credentials even for the same subject.
+      if (expectedLogin != null && expectedLogin != relayLogin) {
+        throw AccountFailure.denied;
+      }
       _share();
       if (expectedSubject != null && _account?.subject != expectedSubject) {
         throw AccountFailure.denied;
       }
+      return (epoch: _sessionEpoch, credential: credential);
+    }).then((session) async {
       try {
         return await _request(
           path,
-          credential: credential,
+          credential: session.credential,
           body: body,
           signingKey: signingKey,
           signer: signer,
@@ -496,9 +564,11 @@ class BuilderlabAccountClient {
       // Routes also answer 401 for authorization failures, so only a rejected
       // session check ends the session.
       try {
-        await _verify(credential);
+        await _verify(session.credential);
       } on AccountFailure catch (failure) {
-        if (failure == AccountFailure.signedOut) await _clearSince(epoch);
+        if (failure == AccountFailure.signedOut) {
+          await _clearSince(session.epoch, credential: session.credential);
+        }
         rethrow;
       }
       throw AccountFailure.denied;
@@ -511,15 +581,21 @@ class BuilderlabAccountClient {
     String relay,
     String nsec, {
     required String expectedSubject,
-  }) => _post(
-    '/v1/buzz/identity/assertions',
-    {
-      'relay_url': relay,
-      'nostr_pubkey': AccountIdentityStore.publicKeyForNsec(nsec),
-    },
-    signingKey: nsec,
-    expectedSubject: expectedSubject,
-  );
+  }) async {
+    final pubkey = AccountIdentityStore.publicKeyForNsec(nsec);
+    final session = account;
+    final value = await _post(
+      '/v1/buzz/identity/assertions',
+      {'relay_url': relay, 'nostr_pubkey': pubkey},
+      signingKey: nsec,
+      expectedLogin: relayLogin,
+      expectedSubject: expectedSubject,
+    );
+    if (session != null && identical(session, account)) {
+      _assertedKeys[session] = pubkey;
+    }
+    return value;
+  }
 
   /// A relay assertion from the session that signed out within
   /// [pushStopWindow], for a push-stop request only. That session is never
@@ -564,20 +640,27 @@ class BuilderlabAccountClient {
   }
 
   /// Ends a session a request found rejected, unless a sign-out already did.
-  Future<void> _clearSince(int epoch) => _storageQueue.run(() async {
-    if (epoch != _sessionEpoch) return;
-    if (readOnlySession) {
-      _credential = null;
-      _unshared = null;
-      _account = null;
-      if (!_disposed) {
-        _subject.value = null;
-        _sessionGeneration.value++;
-      }
-      return;
-    }
-    await _clear();
-  });
+  /// With [credential], only while that is still the adopted session: a
+  /// request running outside the queue can learn its session was rejected
+  /// after a newer sign-in replaced it.
+  Future<void> _clearSince(int epoch, {String? credential}) =>
+      _storageQueue.run(() async {
+        if (epoch != _sessionEpoch) return;
+        if (credential != null && _credential != credential) return;
+        _rejections++;
+        if (readOnlySession) {
+          _credential = null;
+          _unshared = null;
+          _account = null;
+          _reconnectFrom = ++_relayLogin;
+          if (!_disposed) {
+            _subject.value = null;
+            _sessionGeneration.value++;
+          }
+          return;
+        }
+        await _clear();
+      });
   Future<void> _clear() async {
     // A session saved but not yet restored (an offline launch) still backs
     // the push stops that follow, so read it before deleting it.
@@ -626,6 +709,7 @@ class BuilderlabAccountClient {
     _credential = null;
     _unshared = null;
     _account = null;
+    _reconnectFrom = ++_relayLogin;
     if (!_disposed) {
       _subject.value = null;
       _sessionGeneration.value++;
@@ -696,13 +780,22 @@ class BuilderlabAccountClient {
         onHeaders: (headers) {
           final status = headers.statusCode;
           if (status >= 200 && status < 300) return;
-          if (status == 403) {
-            final evidence = Zone.current[_RefusalEvidence];
-            if (evidence is _RefusalEvidence) {
-              evidence.clockHint = clockHintMinutes(
-                headers.headers['date'],
-                _now(),
+          if (status == 401 || status == 403) {
+            final evidence = Zone.current[RefusalEvidence];
+            if (evidence is RefusalEvidence) {
+              evidence._refusals.add(
+                IdentityRefusal(
+                  sessionCheck: path == '/v1/auth/me',
+                  status: status,
+                  cfRay: headers.headers.entries
+                      .where((entry) => entry.key.toLowerCase() == 'cf-ray')
+                      .singleOrNull
+                      ?.value,
+                ),
               );
+              evidence._clockHint = status == 401
+                  ? null
+                  : clockHintMinutes(headers.headers['date'], _now());
             }
           }
           if (const {401, 403, 400, 404, 409, 422}.contains(status) &&
@@ -820,7 +913,59 @@ class BuilderlabAccountClient {
   }
 }
 
+/// One refused request during identity lookup. Only the hexadecimal Ray ID
+/// is useful for correlation. Discard the optional data center and all
+/// malformed values, including lists of multiple headers.
+final class IdentityRefusal {
+  IdentityRefusal({
+    required this.sessionCheck,
+    required this.status,
+    String? cfRay,
+  }) : rayId = cfRay == null
+           ? null
+           : _ray.firstMatch(cfRay)?.group(1)?.toLowerCase();
+
+  static final _ray = RegExp(r'^([0-9a-fA-F]{16})(?:-[A-Z]{3})?$');
+  final bool sessionCheck;
+  final int status;
+  final String? rayId;
+}
+
+/// Evidence from the sign-in snapshot or device clock, separate from status.
+enum DenialHint { setupRequired, buzzNotListed, clockSkewSuspected, buzzListed }
+
 /// What [BuilderlabAccountClient.observingRefusals] collects for one operation.
-class _RefusalEvidence {
-  int? clockHint;
+class RefusalEvidence {
+  final _refusals = <IdentityRefusal>[];
+  List<IdentityRefusal> get refusals => List.unmodifiable(_refusals);
+  int? _clockHint;
+  int? get clockHint => _clockHint;
+
+  Future<T> observe<T>(Future<T> Function() operation) =>
+      runZoned(operation, zoneValues: {RefusalEvidence: this});
+
+  ({String cause, DenialHint? hint}) lookupDenial(
+    bool? buzzEnabled, {
+    required bool setupRequired,
+  }) => switch (_refusals.lastOrNull) {
+    IdentityRefusal(status: 403, sessionCheck: true) => (
+      cause: 'account.denied.http401.sessionCheck403',
+      hint: null,
+    ),
+    IdentityRefusal(status: 401) => (
+      cause: 'account.denied.http401.validSession',
+      hint: null,
+    ),
+    IdentityRefusal(status: 403) => (
+      cause: 'account.denied.http403',
+      hint: switch (buzzEnabled) {
+        _ when setupRequired => DenialHint.setupRequired,
+        false => DenialHint.buzzNotListed,
+        _ when clockHint != null => DenialHint.clockSkewSuspected,
+        true => DenialHint.buzzListed,
+        null => null,
+      },
+    ),
+    _ => (cause: 'account.denied', hint: null),
+  };
 }

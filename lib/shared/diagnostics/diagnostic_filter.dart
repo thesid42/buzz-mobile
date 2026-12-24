@@ -1,7 +1,9 @@
 import 'package:flutter/foundation.dart';
 import 'package:sentry_flutter/sentry_flutter.dart';
 
+import '../hosted/organization_join_failure.dart';
 import 'diagnostic_reporter.dart';
+import 'organization_join_tags.dart';
 import 'relay_error_tags.dart';
 
 /// The one filter every Dart report, breadcrumb and count passes through
@@ -31,7 +33,15 @@ abstract final class DiagnosticFilter {
   static const installIdTag = 'install.id';
 
   /// Attributes the app itself sets on counts and breadcrumbs.
-  static const appAttributes = {'backend', 'endpoint', 'outcome', 'failure'};
+  static const appAttributes = {
+    'backend',
+    'endpoint',
+    'outcome',
+    'failure',
+    // Push wake counts.
+    'reason',
+    'age',
+  };
 
   /// Attribute prefixes the SDK sets on every count: its own name and
   /// version, the release, the member, and the operating system and device.
@@ -200,13 +210,15 @@ abstract final class DiagnosticFilter {
       _sdkAttributePrefixes.any(key.startsWith);
 
   /// The app tags a report with where it came from, which installation sent
-  /// it and, for a relay error, the call and reason class; the SDK tags it
-  /// with its origin and environment.
+  /// it and, for a relay error, the call and reason class, or for a failed
+  /// organization join, its step, cause and account; the SDK tags it with its
+  /// origin and environment.
   static bool _allowsTag(String key) =>
       key == 'operation' ||
       key == installIdTag ||
       key == RelayErrorTags.callTag ||
       key == RelayErrorTags.reasonTag ||
+      OrganizationJoinTags.tags.contains(key) ||
       key.startsWith('event.') ||
       allowsAttribute(key);
 
@@ -236,6 +248,24 @@ abstract final class DiagnosticFilter {
         SentryRuntime.fromJson(_only(runtime.toJson(), _runtime)),
     ];
     event.tags?.removeWhere((key, _) => !_allowsTag(key));
+    // Add only typed evidence from this join after dropping SDK fields.
+    if (event.throwable case final OrganizationJoinFailure failure) {
+      if (failure.subject case final subject?
+          when subject.isNotEmpty &&
+              !subject.contains('@') &&
+              !subject.contains('://') &&
+              !subject.contains('?') &&
+              !subject.contains('#')) {
+        event.tags = {...?event.tags, 'account.subject': subject};
+      }
+      for (final refusal in failure.refusals) {
+        if (refusal.status != 401 && refusal.status != 403) continue;
+        contexts[refusal.sessionCheck ? 'session_check' : 'identity_lookup'] = {
+          'http_status': refusal.status,
+          'cf_ray': ?refusal.rayId,
+        };
+      }
+    }
     // Nothing sets additional data today; drop it so nothing later can.
     // ignore: deprecated_member_use
     event.extra = null;

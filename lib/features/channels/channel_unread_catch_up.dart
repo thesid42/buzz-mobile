@@ -30,6 +30,18 @@ typedef _UnreadWindow = ({
   bool muted,
 });
 
+/// Per channel, the oldest `created_at` from which every event the relay
+/// stores was read by an unbroken run of unread catch-ups, and when the newest
+/// of them was sent. It restarts with the identity and the community.
+typedef _CatchUpCoverage = ({int from, int sentAt});
+
+final _catchUpCoverageProvider = Provider<Map<String, _CatchUpCoverage>>((ref) {
+  ref.watch(myPubkeyProvider);
+  ref.watch(relayConfigProvider);
+  ref.watch(savedMessageScopeProvider);
+  return {};
+});
+
 class _HomeThreadRoots {
   final resolved = <(String, String)>{};
   final pending = <String, NostrEvent>{};
@@ -57,6 +69,9 @@ extension _UnreadCatchUp on ChannelsNotifier {
         _observedUnreadEventsByChannel[id]?.containsKey(event.id) == true) {
       return;
     }
+    _discardedWhileMuted[id] = _Discard(
+      max(event.createdAt, _discardedWhileMuted[id]?.through ?? 0),
+    );
     _completeWindows.remove(id);
     _mutedSkips.update(id, (count) => count + 1, ifAbsent: () => 1);
   }
@@ -93,7 +108,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
   /// membership refresh a join performs and the reconnect backstop, so the
   /// token is unconditional rather than tied to discovery. A retired refresh
   /// returns instead of throwing: nothing awaits this future, so a thrown
-  /// [_StaleChannelRefresh] would only surface as an unhandled error.
+  /// [StaleChannelRefresh] would only surface as an unhandled error.
   ///
   /// The request fence and subscription generation are passed from the refresh
   /// that installed [channels], preserving request ownership after detachment.
@@ -105,28 +120,32 @@ extension _UnreadCatchUp on ChannelsNotifier {
     if (!_lifecycleRef.mounted) return;
     // A catch-up that misses channels is retried, as a list read.
     var incomplete = false;
+    final followRevision = _followRevision;
     _settledUnreadGeneration = null;
     var catchUpChannelIds = const <String>{};
     try {
-      // Before any read that can throw, so a failed setup marks them unknown.
       final activeChannels = [
         for (final channel in channels)
           if (channel.isMember && !channel.isArchived) channel,
       ];
+      final members = {for (final c in activeChannels) c.id};
       final channelById = {
         for (final channel in activeChannels) channel.id: channel,
       };
       catchUpChannelIds = channelById.keys.toSet();
-      _completeWindows.removeWhere((id, _) => !channelById.containsKey(id));
-      _mutedSkips.removeWhere((id, _) => !channelById.containsKey(id));
+      _completeWindows.removeWhere((id, _) => !members.contains(id));
+      _mutedSkips.removeWhere((id, _) => !members.contains(id));
+      _unreadOverflows.removeWhere((id, _) => !members.contains(id));
       final myPk = _lifecycleRef.read(myPubkeyProvider);
       if (myPk == null) return;
 
       final session = _lifecycleRef.read(relaySessionProvider.notifier);
       final mutedChannelIds = _mutedChannelIds();
       final mutedSkipsAtStart = Map.of(_mutedSkips);
+      final overflowsAtStart = Map.of(_unreadOverflows);
       final readState = _lifecycleRef.read(readStateProvider);
       final requestedAt = currentUnixSeconds();
+      final savedScopeAtStart = _lifecycleRef.read(savedMessageScopeProvider);
       // Floored at the cutoff for now, not the published floor, so the
       // catch-up never asks for posts past the retention horizon.
       final readAtByChannel = {
@@ -239,6 +258,8 @@ extension _UnreadCatchUp on ChannelsNotifier {
       // [_deletionsSince], which asks for them to see whether the Active head
       // went. They are not new to the unread state, so they only reach it.
       final headDeletedIds = <String>{};
+      // Home's snapshot retires these once per response, not per deletion.
+      final homeTargets = <String>{};
       for (final event in events) {
         final channelId = event.channelId;
         if (channelId != null &&
@@ -252,6 +273,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
             (channelId == null && event.kind == EventKind.deletion)) {
           if (_applyUnreadDeletion(event)) {
             appliedDeletion = true;
+            homeTargets.addAll(_deletionTargets(event));
             batchDeletedIds.addAll(
               event.tags
                   .where((tag) => tag.length >= 2 && tag[0] == 'e')
@@ -260,12 +282,26 @@ extension _UnreadCatchUp on ChannelsNotifier {
           }
         }
       }
+      pruneHomeFeedTargets(_lifecycleRef, {...headDeletedIds, ...homeTargets});
 
+      // After the deletions above, which retire the saved pages they change.
+      _extendSavedPages(
+        events,
+        channelById,
+        sinceByChannel,
+        failedChannelIds,
+        requestedAt,
+        savedScopeAtStart,
+        {...batchDeletedIds, ...headDeletedIds},
+        members,
+      );
+
+      final me = myPk.toLowerCase();
       var threadInterestChanged = false;
       for (final event in events) {
         if (batchDeletedIds.contains(event.id)) continue;
         if (EventKind.channelMessageEventKinds.contains(event.kind) &&
-            event.pubkey.toLowerCase() == myPk.toLowerCase() &&
+            event.pubkey.toLowerCase() == me &&
             _addSelfThreadInterest(event)) {
           threadInterestChanged = true;
         }
@@ -275,7 +311,9 @@ extension _UnreadCatchUp on ChannelsNotifier {
       // This history pass is synchronous. All events share the same follow
       // choices; resolving the providers per event blocks frames on large reads.
       final follows = _lifecycleRef.read(threadFollowsProvider);
+      _historyFollowRevision = followRevision;
       final followNotifier = _lifecycleRef.read(threadFollowsProvider.notifier);
+      final quiet = _lifecycleRef.read(quietAgentMessagesProvider);
       final recordedAtByChannel = <String, int>{};
       final windowSizeByChannel = <String, int>{};
       final oldestQuietByChannel = <String, NostrEvent>{};
@@ -304,33 +342,40 @@ extension _UnreadCatchUp on ChannelsNotifier {
         if (event.threadReference.rootId case final rootId?) {
           followNotifier.noteThreadChannel(rootId, channelId);
         }
-        if (event.pubkey.toLowerCase() == myPk.toLowerCase()) continue;
+        if (event.pubkey.toLowerCase() == me) continue;
         if (readAt != null && event.createdAt <= readAt) continue;
-        if (!shouldNotifyForEvent(
+        if (!_admits(
           event,
+          channelId,
           myPk,
-          participatedRootIds: _participatedRootIds,
-          followedRootIds: follows.followedRootIds,
-          authoredRootIds: _authoredRootIds,
-          mutedRootIds: channel.isDm ? const {} : follows.unfollowedRootIds,
-          mutedChannelIds: mutedChannelIds,
-          channelId: channel.id,
+          mutedChannelIds,
+          follows.followedRootIds,
+          follows.unfollowedRootIds,
+          isDm: channel.isDm,
         )) {
+          if (mutedChannelIds.contains(channelId) &&
+              (channel.isDm || event.threadReference.parentId == null)) {
+            _extendDiscard(channelId, event.createdAt);
+          }
           continue;
         }
-        if (isQuietAgentMessage(event.tags)) {
+        if (_isQuiet(event, channel, quiet)) {
           final oldest = oldestQuietByChannel[channelId];
           if (oldest == null || event.createdAt < oldest.createdAt) {
             oldestQuietByChannel[channelId] = event;
           }
           continue;
         }
-        if (!_recordUnreadEvent(channel, event, myPk).recorded) continue;
+        if (!_recordUnreadEvent(channel, event, myPk, quiet: quiet).recorded) {
+          continue;
+        }
         recordedAtByChannel[channelId] = max(
           recordedAtByChannel[channelId] ?? 0,
           event.createdAt,
         );
       }
+      final currentMutes = _mutedChannelIds();
+      var retiredHints = false;
       for (final id in channelById.keys) {
         final baseline = (readAtByChannel[id] ?? -1) + 1;
         final previous = _completeWindows[id];
@@ -340,13 +385,45 @@ extension _UnreadCatchUp on ChannelsNotifier {
             previous.sentAt == cursorsAtStart[id]?.sentAt &&
             previous.baseline <= baseline &&
             previous.muted == muted;
+        // A held window that filled while the read ran may have pushed out
+        // a message the read never returned, even if quiet senders have
+        // since shrunk it again.
+        final overflowed = _unreadOverflows[id] != overflowsAtStart[id];
         final complete =
             !failedChannelIds.contains(id) &&
             _mutedSkips[id] == mutedSkipsAtStart[id] &&
+            !overflowed &&
             (windowSizeByChannel[id] ?? 0) < _unreadCatchUpLimit &&
             (_observedUnreadEventsByChannel[id]?.length ?? 0) <
                 _unreadCatchUpLimit &&
             (sinceByChannel[id]! <= baseline || extendsPrevious);
+        // A whole read says whether the window filled; an incremental one
+        // leaves what the last whole read found. Live posts merged in while
+        // the read ran can fill it too, so a short read clears the mark only
+        // when the merged window is short as well and never filled meanwhile.
+        final windowFull =
+            (windowSizeByChannel[id] ?? 0) >= _unreadCatchUpLimit || overflowed;
+        if (!failedChannelIds.contains(id)) {
+          if (windowFull) {
+            _fullUnreadWindows.add(id);
+          } else if (sinceByChannel[id]! <= baseline &&
+              (_observedUnreadEventsByChannel[id]?.length ?? 0) <
+                  _unreadCatchUpLimit) {
+            _fullUnreadWindows.remove(id);
+          }
+        }
+        // A truncated muted page cannot prove an empty window after unmute.
+        if (muted && windowFull) {
+          _extendDiscard(id, requestedAt);
+        } else if (complete && !muted) {
+          _discardedWhileMuted.remove(id);
+        }
+        if (complete &&
+            sinceByChannel[id]! <= baseline &&
+            muted == currentMutes.contains(id) &&
+            _retireRestored(id)) {
+          retiredHints = true;
+        }
         if (complete) {
           _completeWindows[id] = (
             generation: subscriptionGeneration,
@@ -392,7 +469,8 @@ extension _UnreadCatchUp on ChannelsNotifier {
         ...batchDeletedIds,
         ...headDeletedIds,
       });
-      if (recordedAtByChannel.isNotEmpty ||
+      if (retiredHints ||
+          recordedAtByChannel.isNotEmpty ||
           appliedDeletion ||
           coverageChanged) {
         _publishUnreadCatchUp(recordedAtByChannel);
@@ -404,7 +482,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
           channelById,
           readAtByChannel,
           myPk,
-          fence,
+          fence.scope,
           subscriptionGeneration,
         ),
       );
@@ -458,17 +536,31 @@ extension _UnreadCatchUp on ChannelsNotifier {
     Map<String, Channel> channelById,
     Map<String, int?> readAtByChannel,
     String myPk,
-    _ChannelRefreshFence fence,
+    String scope,
     int subscriptionGeneration,
   ) async {
-    if (!_lifecycleRef.mounted ||
-        _isCatchUpRetired(fence, subscriptionGeneration)) {
+    // The lookup belongs to the installed list. A refresh can fail before
+    // replacing it, so starting one must not retire this list's retries.
+    bool retired() =>
+        !_lifecycleRef.mounted ||
+        subscriptionGeneration != _subscriptionVersion ||
+        scope != _refreshCoordinator.currentScope();
+
+    if (retired()) {
       return;
     }
     _homeRoots.retry.cancelPending();
-    void retryRoots() {
-      if (!_lifecycleRef.mounted ||
-          _isCatchUpRetired(fence, subscriptionGeneration)) {
+    void retryRoots() async {
+      // A replacement owns these roots once installed. On failure the
+      // installed list still needs this attempt. Recheck after supersession.
+      while (!retired() && _listFetch != null) {
+        try {
+          await _listFetch;
+        } catch (_) {
+          // The list caller handles the failure.
+        }
+      }
+      if (retired()) {
         return;
       }
       if (!_lifecycleRef.read(appForegroundProvider) ||
@@ -487,7 +579,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
               id: reads.effectiveTimestamp(id, now: currentUnixSeconds()),
           },
           myPk,
-          fence,
+          scope,
           subscriptionGeneration,
         ),
       );
@@ -497,27 +589,32 @@ extension _UnreadCatchUp on ChannelsNotifier {
       // A new device may receive the reply long after the viewer's original
       // post has fallen outside this unread window. Enrich those replies after
       // ordinary badge updates, independently of catch-up readiness.
-      final windowIds = {for (final event in events) event.id};
       _homeRoots.pending.removeWhere(
         (_, event) =>
             !channelById.containsKey(event.channelId) ||
             event.createdAt <= (readAtByChannel[event.channelId] ?? 0),
       );
       final missingRoots = <String, Set<String>>{};
+      // Most of a window is top-level posts, which have no root to recover.
+      // The checks below are independent, so they run cheapest first, and the
+      // window's IDs are collected only once a reply needs them.
+      final me = myPk.toLowerCase();
+      late final windowIds = {for (final event in events) event.id};
+      late final quiet = _lifecycleRef.read(quietAgentMessagesProvider);
       for (final event in events) {
-        final channel = event.channelId;
         final root = event.threadReference.rootId;
-        if (!EventKind.channelMessageEventKinds.contains(event.kind) ||
-            event.pubkey.toLowerCase() == myPk.toLowerCase() ||
-            isQuietAgentMessage(event.tags) ||
-            channel == null ||
+        if (root == null) continue;
+        final channel = event.channelId;
+        if (channel == null ||
             !channelById.containsKey(channel) ||
-            root == null ||
-            windowIds.contains(root) ||
-            _homeRoots.resolved.contains((channel, root)) ||
             event.createdAt <= (readAtByChannel[channel] ?? 0) ||
+            !EventKind.channelMessageEventKinds.contains(event.kind) ||
             _authoredRootIds.contains(root) ||
-            _participatedRootIds.contains(root)) {
+            _participatedRootIds.contains(root) ||
+            event.pubkey.toLowerCase() == me ||
+            _isQuiet(event, channelById[channel], quiet) ||
+            _homeRoots.resolved.contains((channel, root)) ||
+            windowIds.contains(root)) {
           continue;
         }
         _homeRoots.pending[event.id] = event;
@@ -548,8 +645,7 @@ extension _UnreadCatchUp on ChannelsNotifier {
           operation: 'thread root lookup',
           failedChannelIds: failed,
         );
-        if (!_lifecycleRef.mounted ||
-            _isCatchUpRetired(fence, subscriptionGeneration)) {
+        if (retired()) {
           return;
         }
 
@@ -580,22 +676,31 @@ extension _UnreadCatchUp on ChannelsNotifier {
         _homeRoots.retry.schedule(retryRoots);
       }
       if (recoveredInterest) _writeThreadInterestStores(myPk);
+      // An extension may have named a conversation, or an agent may have
+      // become known, during the root lookup. The replies still pending then
+      // weren't held, so nothing pruned them: classify them afresh.
+      final recordQuiet = _lifecycleRef.read(quietAgentMessagesProvider);
       final changed = <String, int>{};
+      // This pass is synchronous, so every reply is judged by the same read
+      // state, follow choices and mutes. Each is read at most once, and only
+      // if a reply gets that far: a provider read per reply blocks frames on
+      // a large window.
+      late final reads = _lifecycleRef.read(readStateProvider);
+      late final follows = _lifecycleRef.read(threadFollowsProvider);
+      late final mutedChannelIds = _mutedChannelIds();
       for (final event in candidates) {
         final channel = channelById[event.channelId];
+        final root = event.threadReference.rootId;
         if (channel == null ||
-            missingRoots[channel.id]?.contains(event.threadReference.rootId) !=
-                true ||
-            !_authoredRootIds.contains(event.threadReference.rootId) ||
+            missingRoots[channel.id]?.contains(root) != true ||
+            !_authoredRootIds.contains(root) ||
             event.pubkey == myPk ||
-            isQuietAgentMessage(event.tags) ||
+            _isQuiet(event, channel, recordQuiet) ||
             event.createdAt <=
-                (_lifecycleRef
-                        .read(readStateProvider)
-                        .effectiveTimestamp(
-                          channel.id,
-                          now: currentUnixSeconds(),
-                        ) ??
+                (reads.effectiveTimestamp(
+                      channel.id,
+                      now: currentUnixSeconds(),
+                    ) ??
                     0) ||
             _unscopedUnreadDeletedIds.contains(event.id) ||
             _unreadDeletedIdsByChannel[channel.id]?.contains(event.id) ==
@@ -604,24 +709,32 @@ extension _UnreadCatchUp on ChannelsNotifier {
               event,
               myPk,
               participatedRootIds: _participatedRootIds,
-              followedRootIds: _followedRootIds(),
+              followedRootIds: follows.followedRootIds,
               authoredRootIds: _authoredRootIds,
-              mutedRootIds: _unfollowedRootIds(channel),
-              mutedChannelIds: _mutedChannelIds(),
+              mutedRootIds: _unfollowedRootIdsIn(
+                channel.isDm,
+                mutedChannelIds.contains(channel.id),
+                follows.unfollowedRootIds,
+              ),
+              mutedChannelIds: mutedChannelIds,
               channelId: channel.id,
             )) {
           continue;
         }
         // Broadcast replies can already be recorded as ordinary unread.
         _observedUnreadEventsByChannel[channel.id]?.remove(event.id);
-        if (_recordUnreadEvent(channel, event, myPk).recorded) {
+        if (_recordUnreadEvent(
+          channel,
+          event,
+          myPk,
+          quiet: recordQuiet,
+        ).recorded) {
           changed[channel.id] = max(changed[channel.id] ?? 0, event.createdAt);
         }
       }
       if (changed.isNotEmpty) _publishUnreadCatchUp(changed);
     } catch (error) {
-      if (_lifecycleRef.mounted &&
-          !_isCatchUpRetired(fence, subscriptionGeneration)) {
+      if (!retired()) {
         _homeRoots.retry.schedule(retryRoots);
       }
       debugPrint('[ChannelsNotifier] Home thread lookup failed: $error');
@@ -675,6 +788,9 @@ extension _UnreadCatchUp on ChannelsNotifier {
     final authenticIds = checked.authentic;
     var changed = false;
     for (final event in candidates) {
+      // Only a verified post can change a channel's activity, and only each
+      // channel's newest was verified: one among up to a thousand candidates.
+      if (!authenticIds.contains(event.id)) continue;
       final channelId = event.channelId!;
       if (_unscopedUnreadDeletedIds.contains(event.id) ||
           _unreadDeletedIdsByChannel[channelId]?.contains(event.id) == true) {
