@@ -429,21 +429,35 @@ void main() {
 
     await tester.tap(find.byTooltip('Old actions'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Rename'));
-    await tester.pumpAndSettle();
-    expect(find.text('Rename Section'), findsOneWidget);
-    await tester.tap(find.text('Cancel'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Old actions'));
-    await tester.pumpAndSettle();
     await tester.tap(find.text('Remove'));
     await tester.pumpAndSettle();
     expect(find.text('Delete "Old"?'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Old actions'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+    expect(find.text('Rename Section'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'Design');
+    await tester.tap(find.text('Rename').last);
+    await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Discard order'));
     await tester.pumpAndSettle();
     expect(find.byTooltip('Discard changes'), findsNothing);
+    expect(inList('Design'), findsOneWidget);
+    expect(top('design-crit'), greaterThan(top('Design')));
+    // The sidebar already shows the edit before the debounced write.
+    expect(relay.published, isEmpty);
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    final savedGroups = relay.decrypt(relay.published.single) as Map;
+    expect(
+      savedGroups['sections'].singleWhere((s) => s['id'] == 'old')['name'],
+      'Design',
+    );
+    relay.published.clear();
+
     // Team actions follow the Team section, not the Solo project sharing its
     // ID.
     for (final (header, team) in [('Newer', true), ('Focus', false)]) {
@@ -473,12 +487,12 @@ void main() {
     );
     semantics.dispose();
 
-    // Filter to the Old project, which desktop's records below drop.
+    // Filter to the renamed project, which desktop's records below drop.
     await tester.ensureVisible(find.text('Workspace'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Workspace'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Old').last);
+    await tester.tap(find.text('Design').last);
     await tester.pumpAndSettle();
     expect(inList('design-crit'), findsOneWidget);
     expect(inList('Team'), findsNothing);
@@ -508,7 +522,7 @@ void main() {
         ..emit(head);
     }
     await tester.pumpAndSettle();
-    expect(inList('Old'), findsNothing);
+    expect(inList('Design'), findsNothing);
     expect(inList('Focus'), findsNothing);
     // With its project gone, the chip falls back to All.
     expect(inList('Team'), findsOneWidget);

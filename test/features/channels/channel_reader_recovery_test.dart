@@ -393,6 +393,41 @@ void main() {
     c.dispose();
   });
 
+  fakeAsyncTest(
+    'local section edits are visible before the relay echoes them',
+    (clock) {
+      final relay = SidebarRelay();
+      final c = ProviderContainer(
+        overrides: [
+          savedPrefsProvider.overrideWithValue(prefs),
+          relayConfigProvider.overrideWith(() => _Config(relay.keys.nsec)),
+          relaySessionProvider.overrideWith(() => relay.session),
+          activeCommunityProvider.overrideWith((ref) async => null),
+          appLifecycleProvider.overrideWith(_Lifecycle.new),
+        ],
+      );
+      addTearDown(c.dispose);
+      c.listen(channelSectionsProvider, (_, _) {});
+      clock.flushMicrotasks();
+      final edits = c.read(channelSectionsProvider.notifier);
+      ChannelSectionsState state() => c.read(channelSectionsProvider);
+      edits.createSection('One');
+      edits.createSection('Two');
+      final first = state().store.sections.first.id;
+      edits.moveSectionDown(first);
+      expect(state().store.sections.first.order, 1);
+      final moved = state();
+      edits.moveSectionDown(first);
+      expect(state(), same(moved));
+      edits.moveSectionUp(first);
+      expect(state().store.sections.first.order, 0);
+      edits.renameSection(first, null, icon: '🎨');
+      expect(state().store.sections.first.icon, '🎨');
+      expect(state().store.sections.first.name, 'One');
+      expect(relay.published, isEmpty);
+    },
+  );
+
   fakeAsyncTest('groups stay with the community that owns them', (clock) {
     final relay = SidebarRelay();
     final config = _SwitchableConfig(relay.keys.nsec);

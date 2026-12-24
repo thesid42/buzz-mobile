@@ -111,19 +111,16 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
       _edit((m) => m.createSection(name, channelId: channelId));
 
   void renameSection(String sectionId, String? newName, {String? icon}) =>
-      _manager?.renameSection(sectionId, newName, icon: icon);
+      _edit((m) => m.renameSection(sectionId, newName, icon: icon));
 
-  void deleteSection(String sectionId) {
-    final manager = _manager;
-    if (manager == null) return;
-    manager.deleteSection(sectionId);
-    _emitManagerState(manager);
-  }
+  void deleteSection(String sectionId) =>
+      _edit((m) => m.deleteSection(sectionId));
 
-  void moveSectionUp(String sectionId) => _manager?.moveSectionUp(sectionId);
+  void moveSectionUp(String sectionId) =>
+      _edit((m) => m.moveSectionUp(sectionId));
 
   void moveSectionDown(String sectionId) =>
-      _manager?.moveSectionDown(sectionId);
+      _edit((m) => m.moveSectionDown(sectionId));
 
   void assignChannel(String channelId, String sectionId) =>
       _edit((m) => m.assignChannel(channelId, sectionId));
@@ -153,13 +150,13 @@ class ChannelSectionsNotifier extends Notifier<ChannelSectionsState> {
   void unassignChannel(String channelId) =>
       _edit((m) => m.unassignChannel(channelId));
 
-  /// Applies a local edit and emits it at once, as [deleteSection] does,
-  /// rather than waiting for the relay to echo it back.
+  /// Emit local changes immediately, even when the relay is offline.
   void _edit(void Function(ChannelSectionsManager manager) edit) {
     final manager = _manager;
     if (manager == null) return;
+    final before = manager.store;
     edit(manager);
-    _emitManagerState(manager);
+    if (!identical(manager.store, before)) _emitManagerState(manager);
   }
 
   void _emitManagerState(ChannelSectionsManager manager) {
