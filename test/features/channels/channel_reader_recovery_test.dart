@@ -2149,6 +2149,70 @@ void wholeBlobLanes(SharedPreferences Function() prefs) {
       expect(relay.stored.single.id, relay.published.last.id);
     });
 
+    for (final landed in [true, false]) {
+      final outcome = landed ? 'stored' : 'dropped';
+      fakeAsyncTest(
+        'reconnect after undo with a $outcome write and a newer peer head',
+        (clock) {
+          final original = blob('Work');
+          relay.stored.add(
+            relay.event('channel-sections', original, nowSeconds() - 10),
+          );
+          start(clock);
+          final held = relay.holdOk = Completer<void>();
+          m.createSection('Temp');
+          m.assignChannel('chat', 'Work');
+          m.renameSection('Work', 'Ops');
+          clock.elapse(const Duration(seconds: 5));
+          final sent = relay.published.single;
+          if (!landed) relay.stored.remove(sent);
+
+          m.deleteSection(m.store.sections.last.id);
+          m.unassignChannel('chat');
+          m.renameSection('Work', 'Work');
+          m.dispose(flushPending: false);
+
+          // The peer only appends a section to the layout it actually read.
+          final seen = relay.decrypt(relay.stored.last) as Map<String, dynamic>;
+          final peer = {'id': 'peer', 'name': 'peer', 'order': 2};
+          relay.stored.add(
+            relay.event('channel-sections', {
+              ...seen,
+              'sections': [...seen['sections'] as List, peer],
+            }, sent.createdAt + 1),
+          );
+          start(clock);
+          relay.holdOk = null;
+          held.complete();
+          clock.flushMicrotasks();
+
+          expect(names(), ['Work', 'peer']);
+          expect(m.store.assignments, isEmpty);
+          final expected = {
+            ...original,
+            'sections': [...original['sections'] as List, peer],
+          };
+          clock.elapse(const Duration(seconds: 6));
+          expect(relay.published, hasLength(landed ? 2 : 1));
+          expect(relay.decrypt(relay.stored.last), expected);
+          expect(
+            prefs().getString(prefs().getKeys().single),
+            jsonEncode(expected),
+          );
+
+          // A later unrelated publish must not bring back any undone edits.
+          m.createSection('Next');
+          clock.elapse(const Duration(seconds: 6));
+          final next = relay.decrypt(relay.published.last) as Map;
+          expect(
+            [for (final row in next['sections'] as List) row['name']],
+            ['Work', 'peer', 'Next'],
+          );
+          expect(next['assignments'], isEmpty);
+        },
+      );
+    }
+
     for (final confirmation in ['OK', 'echo', 'reconnect']) {
       fakeAsyncTest('post-submit reversals survive $confirmation', (clock) {
         relay.stored.add(

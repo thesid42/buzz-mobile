@@ -96,12 +96,23 @@ class ChannelSectionStore {
   /// Applies fields edited since [base] to the current relay snapshot.
   ChannelSectionStore applyLocalEdits(
     ChannelSectionStore base,
-    ChannelSectionStore remote,
-  ) {
+    ChannelSectionStore remote, {
+    ChannelSectionStore? submitted,
+  }) {
+    // An undo can restore the original value. Replay it only where the
+    // peer still carries the signed value, preserving independent peer edits.
+    bool changed<T>(T local, T original, T? signed, T? incoming) =>
+        local != original ||
+        (submitted != null && incoming == signed && local != signed);
+
+    final sent = {
+      if (submitted != null)
+        for (final row in submitted.sections) row.id: row,
+    };
     final before = {for (final section in base.sections) section.id: section};
     final local = {for (final section in sections) section.id: section};
     final merged = {for (final section in remote.sections) section.id: section};
-    for (final id in before.keys) {
+    for (final id in {...before.keys, ...sent.keys}) {
       if (!local.containsKey(id)) merged.remove(id);
     }
     final usedOrders = {for (final row in merged.values) row.order};
@@ -109,7 +120,10 @@ class ChannelSectionStore {
         ? 0
         : usedOrders.reduce((a, b) => a > b ? a : b) + 1;
     for (final edited in sections) {
-      final previous = before[edited.id];
+      final signed = sent[edited.id];
+      // A section created in flight can also be edited before its echo.
+      final previous =
+          before[edited.id] ?? (merged.containsKey(edited.id) ? signed : null);
       if (previous == null) {
         if (merged.containsKey(edited.id)) continue;
         final order = usedOrders.contains(edited.order)
@@ -125,11 +139,26 @@ class ChannelSectionStore {
         );
         continue;
       }
-      final nameChanged = edited.name != previous.name;
-      final iconChanged = edited.icon != previous.icon;
-      final orderChanged = edited.order != previous.order;
-      if (!(nameChanged || iconChanged || orderChanged)) continue;
       final current = merged[edited.id] ?? previous;
+      final nameChanged = changed(
+        edited.name,
+        previous.name,
+        signed?.name,
+        current.name,
+      );
+      final iconChanged = changed(
+        edited.icon,
+        previous.icon,
+        signed?.icon,
+        current.icon,
+      );
+      final orderChanged = changed(
+        edited.order,
+        previous.order,
+        signed?.order,
+        current.order,
+      );
+      if (!(nameChanged || iconChanged || orderChanged)) continue;
       merged[edited.id] = ChannelSection(
         id: edited.id,
         name: nameChanged ? edited.name : current.name,
@@ -139,9 +168,20 @@ class ChannelSectionStore {
     }
 
     final mergedAssignments = Map<String, String>.of(remote.assignments);
-    for (final channel in {...base.assignments.keys, ...assignments.keys}) {
+    for (final channel in {
+      ...base.assignments.keys,
+      ...assignments.keys,
+      ...?submitted?.assignments.keys,
+    }) {
       final section = assignments[channel];
-      if (section == base.assignments[channel]) continue;
+      if (!changed(
+        section,
+        base.assignments[channel],
+        submitted?.assignments[channel],
+        remote.assignments[channel],
+      )) {
+        continue;
+      }
       if (section == null) {
         mergedAssignments.remove(channel);
       } else {

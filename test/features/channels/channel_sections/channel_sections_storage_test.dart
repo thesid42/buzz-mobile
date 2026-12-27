@@ -7,6 +7,54 @@ void main() {
   const local = ChannelSectionStore(
     sections: [ChannelSection(id: 'phone', name: 'Phone', order: 0)],
   );
+  test('undo only replaces signed fields still present on the peer', () {
+    const signed = ChannelSectionStore(
+      sections: [
+        ChannelSection(id: 'phone', name: 'Ops', icon: '🎨', order: 1),
+        ChannelSection(id: 'new', name: 'Draft', order: 0),
+      ],
+      assignments: {'chat': 'phone'},
+    );
+    const peer = ChannelSectionStore(
+      sections: [
+        ChannelSection(id: 'phone', name: 'Team', icon: '🎨', order: 1),
+        ChannelSection(id: 'new', name: 'Draft', order: 0),
+      ],
+      assignments: {'chat': 'new'},
+    );
+    const edited = ChannelSectionStore(
+      sections: [
+        ChannelSection(id: 'phone', name: 'Phone', order: 0),
+        ChannelSection(id: 'new', name: 'Plans', order: 1),
+      ],
+    );
+    final merged = edited.applyLocalEdits(local, peer, submitted: signed);
+    expect(merged.sections.first.name, 'Team');
+    expect(merged.sections.first.icon, isNull);
+    expect(merged.sections.last.name, 'Plans');
+    expect(merged.sections.map((s) => s.order), [0, 1]);
+    expect(merged.assignments, {'chat': 'new'});
+  });
+
+  test('a missing write still needs to publish the fields the phone kept', () {
+    const signed = ChannelSectionStore(
+      sections: [
+        ChannelSection(id: 'phone', name: 'Ops', icon: '🎨', order: 0),
+      ],
+    );
+    const edited = ChannelSectionStore(
+      sections: [
+        ChannelSection(id: 'phone', name: 'Phone', icon: '🎨', order: 0),
+      ],
+    );
+    const peer = ChannelSectionStore(
+      sections: [ChannelSection(id: 'phone', name: 'Team', order: 0)],
+    );
+    final merged = edited.applyLocalEdits(local, peer, submitted: signed);
+    expect(merged.sections.single.name, 'Team');
+    expect(merged.sections.single.icon, '🎨');
+  });
+
   test(
     'concurrent creations get distinct positions across repeated merges',
     () {

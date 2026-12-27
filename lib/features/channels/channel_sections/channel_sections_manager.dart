@@ -513,19 +513,21 @@ class ChannelSectionsManager {
       if (_isAfterCursor(event.createdAt, event.id)) {
         _lastRemoteCreatedAt = event.createdAt;
         _lastRemoteEventId = event.id;
-        // Our own EVENT may beat its OK or arrive after a process restart.
-        // A reversal is an edit relative to the signed snapshot, even when
-        // it restores a value from the older pre-publish base.
+        // Our own EVENT proves the write landed. A newer peer head
+        // may include only some of its fields, or none at all.
         final sent = _submitted;
-        final base = sent != null && sent.eventId == event.id
-            ? sent.store
-            : _pendingBase;
+        final own = sent?.eventId == event.id;
+        final base = own ? sent!.store : _pendingBase;
         if (sent != null && !_isAfterCursor(sent.createdAt, sent.eventId)) {
           _submitted = null;
         }
         _store = base == null
             ? incoming
-            : _store.applyLocalEdits(base, incoming);
+            : _store.applyLocalEdits(
+                base,
+                incoming,
+                submitted: own ? null : sent?.store,
+              );
         if (base != null) {
           _pendingBase = _samePreferences(_store, incoming) ? null : incoming;
         }
@@ -690,7 +692,9 @@ class ChannelSectionsManager {
         _lastRemoteCreatedAt = createdAt;
         _lastRemoteEventId = signedId;
       }
-      if (_submitted?.eventId == signedId) _submitted = null;
+      // A duplicate does not identify the winner. Keep the journal until
+      // the preflight has compared that head with the submitted values.
+      if (!duplicate && _submitted?.eventId == signedId) _submitted = null;
       if (!duplicate &&
           createdAt == _lastRemoteCreatedAt &&
           signedId == _lastRemoteEventId) {
